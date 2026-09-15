@@ -33,6 +33,8 @@
 #include <geometry_msgs/msg/vector3_stamped.hpp>
 
 #include <algorithm>
+#include <array>
+#include <cfloat>
 #include <chrono>
 #include <cmath>
 #include <iostream>
@@ -48,6 +50,42 @@ using namespace std::chrono_literals;
 using namespace px4_msgs::msg;
 
 #define FD_EPSILON DBL_MIN
+
+// ============================================================================
+// Simplified PX4-style body-rate controller
+// Values must match the PX4 MC_* rate-control parameters used for the vehicle.
+// Axis order: roll, pitch, yaw.
+// ============================================================================
+using RateVec3 = std::array<float, 3>;
+
+namespace {
+    constexpr RateVec3 RATE_K  = {1.0f, 1.0f, 1.0f};
+    constexpr RateVec3 RATE_P  = {
+        // 0.12904656f,   // MC_ROLLRATE_P (exp)
+        // 0.12145931f,   // MC_PITCHRATE_P (exp)
+        // 0.20150004f    // MC_YAWRATE_P (exp)
+        0.15f, 0.15f, 0.20f // sitl
+    };
+    constexpr RateVec3 RATE_I  = {
+        // 0.1679214f,    // MC_ROLLRATE_I
+        // 0.14660715f,   // MC_PITCHRATE_I
+        // 0.19581823f    // MC_YAWRATE_I
+        0.20f, 0.20f, 0.10f // sitl
+    };
+
+    constexpr RateVec3 RATE_D  = {
+        // 0.0024f,       // MC_ROLLRATE_D
+        // 0.0012f,       // MC_PITCHRATE_D
+        // 0.0077581713f  // MC_YAWRATE_D
+        0.003f, 0.003f, 0.0f // sitl
+    };
+    constexpr RateVec3 RATE_FF = {0.0f, 0.0f, 0.0f};
+    constexpr RateVec3 INT_LIM = {0.30f, 0.30f, 0.30f};
+
+    constexpr float YAW_TQ_CUTOFF_HZ = 2.0f;
+    constexpr float PI_F = 3.14159265f;
+    constexpr float TWO_PI_F = 6.28318531f;
+}
 
 class OffboardControl : public rclcpp::Node {
   public:
@@ -107,8 +145,8 @@ class OffboardControl : public rclcpp::Node {
 
         // Geometric controller gains
         // 0 < cI < min(sqrt(kR/Iqxx)/Iqzz, 4*kR*kOmega/(4*kR*Iqzz + kOmega^2))
-        kR_ = this->declare_parameter<double>("kR_", 2.5); // 5.0(sim), 2.5(exp)
-        kOmega_ = this->declare_parameter<double>("kOmega_", 0.35); //0.8(sim), 0.35(exp)
+        kR_ = this->declare_parameter<double>("kR_", 2.5); // 2.5 (try 1.3/0.35)
+        kOmega_ = this->declare_parameter<double>("kOmega_", 0.35); // 0.35
         kI_ = this->declare_parameter<double>("kI_", 0.0); // 0.1 
         cI_ = this->declare_parameter<double>("cI_", 0.0); // 0.5 
 
@@ -130,6 +168,8 @@ class OffboardControl : public rclcpp::Node {
 
         RCLCPP_INFO(this->get_logger(), "Starting Offboard Control Node in '%s' mode.", control_mode_.c_str());
 
+        initializeYawFilter();
+
         // Publishers
         offboard_control_mode_publisher_ = this->create_publisher<OffboardControlMode>(px4_namespace + "in/offboard_control_mode", rclcpp::SensorDataQoS());
         attitude_setpoint_publisher_ = this->create_publisher<VehicleAttitudeSetpoint>(px4_namespace + "in/vehicle_attitude_setpoint", rclcpp::SensorDataQoS());
@@ -140,6 +180,7 @@ class OffboardControl : public rclcpp::Node {
         thrust_setpoint_publisher_ = this->create_publisher<VehicleThrustSetpoint>(px4_namespace + "in/vehicle_thrust_setpoint", rclcpp::SensorDataQoS());
         qsf_attitude_debug_publisher_ = this->create_publisher<geometry_msgs::msg::PoseArray>("debug/qsf_attitude", 10);
         controller_output_debug_publisher_ = this->create_publisher<geometry_msgs::msg::WrenchStamped>("debug/qsf_controller_output", 10);
+        px4_rate_ident_debug_publisher_ = this->create_publisher<geometry_msgs::msg::WrenchStamped>("debug/px4_rate_ident", rclcpp::SensorDataQoS());
         inner_integral_debug_publisher_ =this->create_publisher<geometry_msgs::msg::Vector3Stamped>("/debug/qsf_inner_integral", 10);
 
         // Subscribers
@@ -180,17 +221,52 @@ class OffboardControl : public rclcpp::Node {
                     // Reset integral when entering offboard mode
                     reset_qsf_integral_ = true;
                     reset_position_integral_ = true;
-                    reset_inner_integral_ = true; 
-                    RCLCPP_INFO(this->get_logger(), "Resetting integral state for QSF offset controller.");
+                    reset_inner_integral_ = true;
+                    resetRateController();
+                    last_rate_sample_us_ = 0;
+                    previous_rate_valid_ = false;
+                    lee_rate_sp_valid_ = false;
+                    RCLCPP_INFO(this->get_logger(), "Resetting controller integral states.");
                 } else if (!is_offboard_ && was_offboard) {
+                    lee_rate_sp_valid_ = false;
+                    last_rate_sample_us_ = 0;
+                    previous_rate_valid_ = false;
+                    resetRateController();
                     RCLCPP_INFO(this->get_logger(), "Offboard mode disengaged.");
                 }
             });
 
-        // use FMU odometry
+        // FMU VehicleOdometry. Its angular_velocity field is body-fixed FRD and
+        // is used as the measurement for the Lee/PX4-style inner rate loop.
+        // This part runs regardless of use_ekf_: use_ekf_ only selects whether
+        // position/attitude/linear velocity are also taken from this message.
         vehicle_odometry_subscriber_ =
             this->create_subscription<px4_msgs::msg::VehicleOdometry>("/fmu/out/vehicle_odometry", rclcpp::SensorDataQoS(), [this](const px4_msgs::msg::VehicleOdometry::SharedPtr msg) {
-                if (!use_ekf_) return; // ignore if relying on external vision
+                // Rate-loop source selection:
+                //   * Physical experiment: always use PX4 VehicleOdometry rates (FRD).
+                //   * SITL + use_ekf_=true: use PX4 VehicleOdometry rates.
+                //   * SITL + use_ekf_=false: Gazebo odometry drives the rate loop below,
+                //     avoiding two callbacks running the same inner controller.
+                const bool use_fmu_rate_source = (!use_sim_) || use_ekf_;
+
+                if (use_fmu_rate_source) {
+                    if (std::isfinite(msg->angular_velocity[0]) &&
+                        std::isfinite(msg->angular_velocity[1]) &&
+                        std::isfinite(msg->angular_velocity[2]))
+                    {
+                        const Eigen::Vector3d rate_frd(
+                            msg->angular_velocity[0],
+                            msg->angular_velocity[1],
+                            msg->angular_velocity[2]);
+                        runLeeRateController(rate_frd, msg->timestamp_sample);
+                    } else {
+                        RCLCPP_WARN_THROTTLE(
+                            this->get_logger(), *this->get_clock(), 1000,
+                            "VehicleOdometry angular_velocity contains NaN/Inf. Skipping rate-control sample.");
+                    }
+                }
+
+                if (!use_ekf_) return; // position/attitude state comes from external vision
 
                 if (std::isnan(msg->q[0]) || std::isnan(msg->velocity[0])) {
                     RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000, "VehicleOdometry contains NaN. EKF not ready.");
@@ -246,6 +322,25 @@ class OffboardControl : public rclcpp::Node {
                     
                     sls_offset_params_.latest_vel_enu_ = R_body_to_world * lin_vel;
                     sls_offset_params_.latest_rate_frd_ = Eigen::Vector3d(ang_vel.x(), -ang_vel.y(), -ang_vel.z()); // FLU -> FRD
+
+                    // In SITL without EKF state feedback, drive the copied PX4
+                    // rate controller directly from Gazebo's body-rate measurement.
+                    uint64_t sample_timestamp_us =
+                        static_cast<uint64_t>(msg->header.stamp.sec) * 1000000ULL +
+                        static_cast<uint64_t>(msg->header.stamp.nanosec) / 1000ULL;
+
+                    // Some simulated odometry publishers may leave the header stamp at zero.
+                    // Fall back to the ROS clock so the rate-loop timing remains monotonic.
+                    if (sample_timestamp_us == 0) {
+                        sample_timestamp_us = static_cast<uint64_t>(this->get_clock()->now().nanoseconds() / 1000);
+                    }
+
+                    if (std::isfinite(sls_offset_params_.latest_rate_frd_.x()) &&
+                        std::isfinite(sls_offset_params_.latest_rate_frd_.y()) &&
+                        std::isfinite(sls_offset_params_.latest_rate_frd_.z()))
+                    {
+                        runLeeRateController(sls_offset_params_.latest_rate_frd_, sample_timestamp_us);
+                    }
                 } else {
                     // Vicon provides velocities in world frame (ENU)
                     sls_offset_params_.latest_vel_enu_ = lin_vel;
@@ -297,6 +392,7 @@ class OffboardControl : public rclcpp::Node {
     rclcpp::Publisher<VehicleThrustSetpoint>::SharedPtr thrust_setpoint_publisher_;
     rclcpp::Publisher<geometry_msgs::msg::PoseArray>::SharedPtr qsf_attitude_debug_publisher_; // attitude tracking debug
     rclcpp::Publisher<geometry_msgs::msg::WrenchStamped>::SharedPtr controller_output_debug_publisher_; // controller output debug
+    rclcpp::Publisher<geometry_msgs::msg::WrenchStamped>::SharedPtr px4_rate_ident_debug_publisher_; // force=Omega [rad/s], torque=normalized PX4 torque command
     rclcpp::Publisher<geometry_msgs::msg::Vector3Stamped>::SharedPtr inner_integral_debug_publisher_;
     rclcpp::Publisher<TrajectorySetpoint>::SharedPtr trajectory_setpoint_publisher_;
     rclcpp::Publisher<TrajectorySetpoint>::SharedPtr debug_trajectory_setpoint_publisher_;
@@ -316,6 +412,22 @@ class OffboardControl : public rclcpp::Node {
     bool ref_received_{false};
     bool is_offboard_{false};
     rclcpp::Time start_time_;
+
+    // Simplified PX4-style rate-controller state. These persist between
+    // body-rate samples. The source is PX4 VehicleOdometry in experiment
+    // (and SITL when use_ekf_=true), or Gazebo odometry in SITL when
+    // use_ekf_=false. Angular acceleration is estimated internally only for
+    // the copied PX4 D term; identification data records Omega and torque_n
+    // so dOmega can be differentiated offline from the bag.
+    RateVec3 rate_integral_{0.0f, 0.0f, 0.0f};
+    float yaw_filter_state_{0.0f};
+    float yaw_filter_time_constant_{0.0f};
+    Eigen::Vector3d lee_rate_sp_frd_{Eigen::Vector3d::Zero()};
+    double lee_normalized_thrust_{0.0};
+    bool lee_rate_sp_valid_{false};
+    uint64_t last_rate_sample_us_{0};
+    RateVec3 previous_rate_frd_{0.0f, 0.0f, 0.0f};
+    bool previous_rate_valid_{false};
 
     // Control Parameters
     std::string control_mode_;
@@ -357,7 +469,7 @@ class OffboardControl : public rclcpp::Node {
         double load_mass_ = 0.191; // 0.191 kg for experiment
         double R_bi[9];
         Eigen::Matrix3d R_Bd;                      // Desired UAV attitude
-        double l = 0.75; // 0.92, Cable length
+        double l = 0.5; // 0.92, Cable length
         double q_vec[3] = {0.0, 0.0, 0.0};
         double dq[3] = {0.0, 0.0, 0.0};
         // double L_offset_[3] = {0.12, -0.12, 0.06}; // Offset of load from UAV in meters (FRD) (x, -y, -z)
@@ -401,6 +513,16 @@ class OffboardControl : public rclcpp::Node {
     void publish_offboard_control_mode();
     void publish_trajectory_setpoint();
     void publish_se3_setpoint(sls_offset_params &sls_offset_params);
+
+    // Simplified PX4-style rate controller for Lee's torque-control path.
+    void initializeYawFilter();
+    void updateRateIntegral(const RateVec3 &rate_error, float dt);
+    float updateYawTorqueFilter(float yaw_torque, float dt);
+    RateVec3 px4RateToTorque(const RateVec3 &rate_sp, const RateVec3 &rate, const RateVec3 &angular_accel, float dt);
+    void resetRateController();
+    void runLeeRateController(const Eigen::Vector3d &rate_frd, uint64_t timestamp_sample_us);
+    void publish_px4_rate_ident_debug(const RateVec3 &rate, const RateVec3 &torque_norm);
+
     void timer_callback(void);
     Eigen::Vector3d compute_acceleration_command(const Eigen::Vector3d &p, const Eigen::Vector3d &v, const Eigen::Vector3d &p_d, const Eigen::Vector3d &v_d, const Eigen::Vector3d &a_d);
 
@@ -750,24 +872,207 @@ void OffboardControl::publish_se3_setpoint(OffboardControl::sls_offset_params &s
     double f = -F_d.dot(R_.col(2)); // f = -F_d R e3
     sls_offset_params_.des_thrust = -f; // for debug publisher
     double thrust_command = f / mass_;
-    Eigen::Vector3d torque_cmd = sls_offset_thrust_torque_inner_loop(thrust_command);
+    // Eigen::Vector3d torque_cmd = sls_offset_thrust_torque_inner_loop(thrust_command);
 
-    // use different drone mass in sdf and tune calib_thrust_ until acc = 0
-    RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 200, "[Lee] z_err=%.3f", e_p.z());
-    // RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 200, "[Lee] z=%.3f vz=%.3f", p.z(), v.z());
-    // sls_offset_params_.R_Bd << Eigen::Matrix3d::Identity(); // calibration test
-    // double calibration_thrust = std::clamp(calib_thrust_, 0.0, 1.0);
-    // publish_torque_thrust_setpoints(torque_cmd, calibration_thrust);
 
-    double normalized_thrust;
-    // normalized_thrust = norm_thrust_const_ * thrust_command + norm_thrust_offset_;
-    // normalized_thrust =  -0.0009405*thrust_command*thrust_command + 0.05662*thrust_command + 0.12421;
-    // normalized_thrust = std::clamp(normalized_thrust, 0.0, 1.0);
+    // ===============================================================================================================
+    // Lee desired attitude -> desired body-rate reference.
+    // The quaternion controller operates in ROS ENU/FLU, then the resulting rate
+    // setpoint is converted once to PX4 FRD and stored for the fast rate loop.
+    // ===============================================================================================================
+    Eigen::Vector4d q_des_ned = rotation_matrix_to_quaternion(R_d);
+    Eigen::Quaterniond q_ned_obj(q_des_ned(0), q_des_ned(1), q_des_ned(2), q_des_ned(3));
+    Eigen::Quaterniond q_enu_obj = px4_ros_com::frame_transforms::px4_to_ros_orientation(q_ned_obj);
+    Eigen::Vector4d q_des_enu(q_enu_obj.w(), q_enu_obj.x(), q_enu_obj.y(), q_enu_obj.z());
 
-    // Produced together with normalized torque by f450_px4_inverse_sitl()
-    normalized_thrust = lee_sitl_normalized_thrust_;
+    auto rate_thrust_cmd = sls_offset_attitude_to_body_rate_and_thrust(latest_attitude_, q_des_enu, thrust_command);
 
-    publish_torque_thrust_setpoints(torque_cmd, normalized_thrust); 
+    const Eigen::Vector3d body_rate_frd = px4_ros_com::frame_transforms::baselink_to_aircraft_body_frame(rate_thrust_cmd.first);
+
+    lee_rate_sp_frd_ = body_rate_frd;
+    lee_normalized_thrust_ = std::clamp(rate_thrust_cmd.second, 0.0, 1.0);
+    lee_rate_sp_valid_ = true;
+
+    // No torque is published here. The selected FRD body-rate source
+    // drives runLeeRateController(): PX4 VehicleOdometry in experiment, or
+    // Gazebo odometry in SITL when use_ekf_=false.
+}
+
+
+// ============================================================================
+// Simplified PX4-style rate controller
+// No land-detection gating and no ControlAllocatorStatus saturation feedback.
+// ============================================================================
+
+void OffboardControl::initializeYawFilter() {
+    if (YAW_TQ_CUTOFF_HZ > FLT_EPSILON) {
+        yaw_filter_time_constant_ = 1.0f / (TWO_PI_F * YAW_TQ_CUTOFF_HZ);
+    } else {
+        yaw_filter_time_constant_ = 0.0f;
+    }
+}
+
+void OffboardControl::updateRateIntegral(const RateVec3 &rate_error, float dt) {
+    const float radians_400 = 400.0f * PI_F / 180.0f;
+
+    for (int i = 0; i < 3; ++i) {
+        float i_factor = rate_error[i] / radians_400;
+        i_factor = std::max(0.0f, 1.0f - i_factor * i_factor);
+
+        const float gain_i = RATE_K[i] * RATE_I[i];
+        const float rate_i = rate_integral_[i] + i_factor * gain_i * rate_error[i] * dt;
+
+        if (std::isfinite(rate_i)) {
+            rate_integral_[i] = std::clamp(rate_i, -INT_LIM[i], INT_LIM[i]);
+        }
+    }
+}
+
+float OffboardControl::updateYawTorqueFilter(float yaw_torque, float dt) {
+    const uint64_t dt_us = static_cast<uint64_t>(dt * 1e6f);
+    const float sample_interval = static_cast<float>(dt_us) * 1e-6f;
+    const float denominator = yaw_filter_time_constant_ + sample_interval;
+
+    float alpha = 0.0f;
+    if (denominator > FLT_EPSILON) {
+        alpha = sample_interval / denominator;
+    }
+
+    yaw_filter_state_ = yaw_filter_state_ + alpha * (yaw_torque - yaw_filter_state_);
+
+    return yaw_filter_state_;
+}
+
+RateVec3 OffboardControl::px4RateToTorque(const RateVec3 &rate_sp, const RateVec3 &rate, const RateVec3 &angular_accel, float dt){
+    // Same bounds as the copied PX4 rate-control code.
+    dt = std::clamp(dt, 0.000125f, 0.02f);
+
+    RateVec3 rate_error{};
+    for (int i = 0; i < 3; ++i) {
+        rate_error[i] = rate_sp[i] - rate[i];
+    }
+
+    RateVec3 torque{};
+    for (int i = 0; i < 3; ++i) {
+        const float gain_p = RATE_K[i] * RATE_P[i];
+        const float gain_d = RATE_K[i] * RATE_D[i];
+
+        torque[i] = gain_p * rate_error[i] + rate_integral_[i] - gain_d * angular_accel[i] + RATE_FF[i] * rate_sp[i];
+    }
+
+    // Match the source ordering: calculate this cycle's torque first, then
+    // update the integral for the next cycle.
+    updateRateIntegral(rate_error, dt);
+
+    // PX4-style yaw torque low-pass filter.
+    torque[2] = updateYawTorqueFilter(torque[2], dt);
+
+    for (int i = 0; i < 3; ++i) {
+        if (!std::isfinite(torque[i])) {
+            torque[i] = 0.0f;
+        }
+    }
+
+    return torque;
+}
+
+void OffboardControl::resetRateController() {
+    rate_integral_ = {0.0f, 0.0f, 0.0f};
+    previous_rate_frd_ = {0.0f, 0.0f, 0.0f};
+    previous_rate_valid_ = false;
+    last_rate_sample_us_ = 0;
+}
+
+void OffboardControl::publish_px4_rate_ident_debug(
+    const RateVec3 &rate,
+    const RateVec3 &torque_norm)
+{
+    geometry_msgs::msg::WrenchStamped msg{};
+    msg.header.stamp = this->now();
+    msg.header.frame_id = "frd";
+
+    // Store measured body rate Omega [rad/s] in the force fields.
+    // This topic is only for system-identification logging; no force is implied.
+    msg.wrench.force.x = rate[0];
+    msg.wrench.force.y = rate[1];
+    msg.wrench.force.z = rate[2];
+
+    // Store the normalized PX4 torque command in the torque fields.
+    msg.wrench.torque.x = torque_norm[0];
+    msg.wrench.torque.y = torque_norm[1];
+    msg.wrench.torque.z = torque_norm[2];
+
+    px4_rate_ident_debug_publisher_->publish(msg);
+}
+
+void OffboardControl::runLeeRateController(
+    const Eigen::Vector3d &rate_frd,
+    uint64_t timestamp_sample_us)
+{
+    // Generic body-rate entry point shared by experiment and SITL.
+    // rate_frd must be body-fixed FRD [rad/s].
+    const RateVec3 rate = {
+        static_cast<float>(rate_frd.x()),
+        static_cast<float>(rate_frd.y()),
+        static_cast<float>(rate_frd.z())
+    };
+
+    // Keep derivative/timing state synchronized even while the controller is
+    // inactive so enabling Lee torque mode does not create a derivative spike.
+    if (!is_offboard_ || control_mode_ != "torque" || att_control_type_ != "Lee" || !lee_rate_sp_valid_) {
+        previous_rate_frd_ = rate;
+        previous_rate_valid_ = true;
+        last_rate_sample_us_ = timestamp_sample_us;
+        return;
+    }
+
+    // First valid sample initializes the finite-difference state.
+    if (!previous_rate_valid_ ||
+        last_rate_sample_us_ == 0 ||
+        timestamp_sample_us <= last_rate_sample_us_)
+    {
+        previous_rate_frd_ = rate;
+        previous_rate_valid_ = true;
+        last_rate_sample_us_ = timestamp_sample_us;
+        return;
+    }
+
+    const float dt_raw =
+        static_cast<float>(timestamp_sample_us - last_rate_sample_us_) * 1e-6f;
+
+    // Estimate angular acceleration only for the copied PX4 D term.
+    // The identification topic deliberately logs only Omega and normalized
+    // torque; dOmega should be differentiated offline from the rosbag.
+    RateVec3 angular_accel{};
+    for (int i = 0; i < 3; ++i) {
+        angular_accel[i] = (rate[i] - previous_rate_frd_[i]) / dt_raw;
+    }
+
+    previous_rate_frd_ = rate;
+    last_rate_sample_us_ = timestamp_sample_us;
+
+    // Desired rate generated by Lee's attitude loop, already converted to FRD.
+    const RateVec3 rate_sp = {
+        static_cast<float>(lee_rate_sp_frd_.x()),
+        static_cast<float>(lee_rate_sp_frd_.y()),
+        static_cast<float>(lee_rate_sp_frd_.z())
+    };
+
+    const RateVec3 torque = px4RateToTorque(rate_sp, rate, angular_accel, dt_raw);
+
+    // Publish the exact pair needed for offline actuator identification:
+    //   force.xyz  = Omega [rad/s] (FRD)
+    //   torque.xyz = normalized PX4 torque command [-]
+    publish_px4_rate_ident_debug(rate, torque);
+
+    // px4RateToTorque() produces normalized torque. Do not send it through
+    // f450_px4_inverse_sitl()/f450_px4_inverse_experiment(), which expect N*m.
+    const Eigen::Vector3d torque_cmd(
+        static_cast<double>(torque[0]),
+        static_cast<double>(torque[1]),
+        static_cast<double>(torque[2]));
+
+    publish_torque_thrust_setpoints(torque_cmd, lee_normalized_thrust_);
 }
 
 Eigen::Vector3d OffboardControl::compute_acceleration_command(const Eigen::Vector3d &p, const Eigen::Vector3d &v, const Eigen::Vector3d &p_d, const Eigen::Vector3d &v_d, const Eigen::Vector3d &a_d) {
@@ -1030,9 +1335,9 @@ Eigen::Vector3d OffboardControl::sls_offset_thrust_torque_inner_loop(double thru
     publish_qsf_controller_output(sls_offset_params_.des_thrust, tau); // torque and thrust debugger
 
     // Normalize tau for torque and thrust setpoint to [-1, 1]
-    // tau[0] = std::clamp(tau[0] / sls_offset_params_.tau_x_max_, -1.0, 1.0);
-    // tau[1] = std::clamp(tau[1] / sls_offset_params_.tau_y_max_, -1.0, 1.0);
-    // tau[2] = std::clamp(tau[2] / sls_offset_params_.tau_z_max_, -1.0, 1.0);
+    // tau[0] = std::clamp(tau[0] / 4.619, -1.0, 1.0);
+    // tau[1] = std::clamp(tau[1] / 4.707, -1.0, 1.0);
+    // tau[2] = std::clamp(tau[2] / 0.705, -1.0, 1.0);
 
     Eigen::Vector3d tau_raw(tau[0], tau[1], tau[2]); // [N m]
     // thrust_command is acceleration [m/s^2].
@@ -1040,11 +1345,11 @@ Eigen::Vector3d OffboardControl::sls_offset_thrust_torque_inner_loop(double thru
     const double thrust_n = mass_ * thrust_command; 
 
     std::pair<Eigen::Vector3d, double> normalized;
-    // if (use_sim_){
-    //     normalized = f450_px4_inverse_sitl(tau_raw, thrust_n);
-    // } else {
+    if (use_sim_){
+        normalized = f450_px4_inverse_sitl(tau_raw, thrust_n);
+    } else {
         normalized = f450_px4_inverse_experiment(tau_raw, thrust_n);
-    // }
+    }
     lee_sitl_normalized_thrust_ = normalized.second;
     return normalized.first;
 
@@ -1158,15 +1463,21 @@ std::pair<Eigen::Vector3d, double> OffboardControl::f450_px4_inverse_experiment(
     //
     // ============================================================
 
+    constexpr double mrs_a = 0.77522;
+    constexpr double mrs_b = -1.2348;
+
     auto thrust_to_motor_norm = [&](double motor_thrust_n) -> double {
         if (motor_thrust_n < 0.0) {
             return -1.0; // mark infeasible
         }
 
-        const double x = 4.0 * motor_thrust_n / mass_exp;
-        const double u = c2 * x * x + c1 * x + c0;
+        // use SITL thrust-motor curve
+        // const double x = 4.0 * motor_thrust_n / mass_exp;
+        // const double u = c2 * x * x + c1 * x + c0;
+        // return u;
 
-        return u;
+        // MRS data
+        return mrs_a * std::sqrt(motor_thrust_n) + mrs_b;
     };
 
 
@@ -1195,8 +1506,7 @@ std::pair<Eigen::Vector3d, double> OffboardControl::f450_px4_inverse_experiment(
                 return false;
             }
 
-            const double u =
-                thrust_to_motor_norm(motor_thrust[i]);
+            const double u = thrust_to_motor_norm(motor_thrust[i]);
 
             if (!std::isfinite(u) ||
                 u < motor_norm_min ||

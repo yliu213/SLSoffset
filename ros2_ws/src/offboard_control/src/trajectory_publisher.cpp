@@ -134,8 +134,8 @@ class TrajectoryPublisher : public rclcpp::Node {
     }
 
     TrajectoryReference compute_circle_reference(double t_sec) const {
-        const double R = 1.0;
-        const double omega = 0.4;
+        const double R = 0.5; // 1.0
+        const double omega = 2.0; // 0.4
         const double x_offset = 0.3;
         const double z_ref = -0.5;
 
