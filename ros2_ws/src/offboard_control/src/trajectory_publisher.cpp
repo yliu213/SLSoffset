@@ -114,10 +114,10 @@ class TrajectoryPublisher : public rclcpp::Node {
     }
 
     TrajectoryReference compute_figure8_reference(double t_sec) const {
-        const double A = 1.5;
-        const double B = 1.0;
-        const double omega = 0.4; //0.4
-        const double z_ref = -0.5;
+        const double A = 1.5;      // 1.5
+        const double B = 1.0;      // 1.0
+        const double omega = 0.4;  // 0.4 
+        const double z_ref = -0.5; 
 
         const double s = std::sin(omega * t_sec);
         const double c = std::cos(omega * t_sec);
@@ -130,12 +130,19 @@ class TrajectoryPublisher : public rclcpp::Node {
         ref.snap = Eigen::Vector3d(A * std::pow(omega, 4) * s, 16.0 * B * std::pow(omega, 4) * s * c, 0.0); // newly added
         ref.yaw = 0.0f;
 
+        // Independent yaw excitation
+        // const double yaw_amp = 20.0 * M_PI / 180.0;  // 20 deg
+        // const double yaw_omega = 1.7;                 // rad/s
+        // const double yaw_phase = M_PI / 6.0;
+        // // Independent yaw oscillation
+        // ref.yaw = yaw_amp * std::sin(yaw_omega * t_sec + yaw_phase);
+
         return ref;
     }
 
     TrajectoryReference compute_circle_reference(double t_sec) const {
-        const double R = 0.5; // 1.0
-        const double omega = 2.0; // 0.4
+        const double R = 1.0; // 1.0
+        const double omega = 0.4; // 0.4
         const double x_offset = 0.3;
         const double z_ref = -0.5;
 
