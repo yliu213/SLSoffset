@@ -21,6 +21,7 @@
 #include <px4_msgs/msg/vehicle_status.hpp>
 #include <px4_msgs/msg/vehicle_thrust_setpoint.hpp>
 #include <px4_msgs/msg/vehicle_torque_setpoint.hpp>
+#include <std_msgs/msg/float64_multi_array.hpp>
 
 #include <rclcpp/rclcpp.hpp>
 #include <stdint.h>
@@ -38,6 +39,8 @@
 #include <iostream>
 #include <string>
 #include <vector>
+#include <optional>
+#include <array>
 
 #include <Eigen/Core>
 #include <Eigen/Dense>
@@ -47,13 +50,72 @@ using namespace std::chrono;
 using namespace std::chrono_literals;
 using namespace px4_msgs::msg;
 
+namespace {
+    using Vec3 = Eigen::Vector3d;
+    using Jet5 = std::array<Vec3, 5>;
+
+    // Binomial coefficients for derivatives through order 4
+    constexpr double C[5][5] = {
+        {1, 0, 0, 0, 0},
+        {1, 1, 0, 0, 0},
+        {1, 2, 1, 0, 0},
+        {1, 3, 3, 1, 0},
+        {1, 4, 6, 4, 1}
+    };
+    // If u = v / ||v||, calculate u and derivatives.
+    // v[n] is the nth derivative of v, NOT a Taylor coefficient.
+    bool unit_vector_jet(const Jet5 &v, Jet5 &u, int order)
+    {
+        if (order < 0 || order > 4) return false;
+
+        double s[5]{};
+        s[0] = v[0].norm();
+
+        if (!std::isfinite(s[0]) || s[0] < 1e-8) return false;
+
+        u[0] = v[0] / s[0];
+
+        for (int n = 1; n <= order; ++n) {
+            double w = 0.0;
+
+            for (int k = 0; k <= n; ++k)
+                w += C[n][k] * v[k].dot(v[n-k]);
+
+            for (int k = 1; k < n; ++k)
+                w -= C[n][k] * s[k] * s[n-k];
+
+            s[n] = w / (2.0 * s[0]);
+
+            Vec3 residual = v[n];
+
+            for (int k = 1; k <= n; ++k)
+                residual -= C[n][k] * s[k] * u[n-k];
+
+            u[n] = residual / s[0];
+
+            if (!std::isfinite(s[n]) || !u[n].allFinite())
+                return false;
+        }
+        return true;
+}
+    // Extract angular velocity from the skew part of a matrix.
+    Vec3 vee_skew(const Eigen::Matrix3d &S)
+    {
+        return Vec3(
+            0.5 * (S(2,1) - S(1,2)),
+            0.5 * (S(0,2) - S(2,0)),
+            0.5 * (S(1,0) - S(0,1))
+        );
+    }
+} // namespace
+
 #define FD_EPSILON DBL_MIN
 
 class OffboardControl : public rclcpp::Node {
   public:
     OffboardControl(std::string px4_namespace)
         : Node("offboard_control_srv"), control_mode_("position"), 
-        kp_(2.0), kv_(1.5), ki_(0.0), mass_(2.0232), // 2.093 for exp, 2.0232 for sim
+        kp_(2.0), kv_(1.5), ki_(0.0), mass_(2.0232 + 0.0126*4 + 0.01*0), // 2.093 for exp, 2.0232 for sim
         // make sure mass & hover thrust are defined                                                                 
         // before using the se3 controller
           hover_thrust_(0.5) {
@@ -70,7 +132,7 @@ class OffboardControl : public rclcpp::Node {
         norm_thrust_offset_ = this->declare_parameter<double>("norm_thrust_offset_", 0.22043); // 0.14344
         calib_thrust_ = this->declare_parameter<double>("calib_thrust_", 0.54);
         ref_rate_limit_ = this->declare_parameter<double>("ref_rate_limit_", 1);
-        att_control_type_ = this->declare_parameter<std::string>("att_control_type_", "Lee"); // "Default", "QSF_offset", "Lee" (For later)
+        att_control_type_ = this->declare_parameter<std::string>("att_control_type_", "Enhanced"); // "Default", "QSF_offset", "Lee", "Enhanced"
 
         // QSF gains
         sls_offset_params_.Kx_int = this->declare_parameter<double>("Kx_int", 10.0000);
@@ -109,8 +171,8 @@ class OffboardControl : public rclcpp::Node {
         // 0 < cI < min(sqrt(kR/Iqxx)/Iqzz, 4*kR*kOmega/(4*kR*Iqzz + kOmega^2))
         kR_ = this->declare_parameter<double>("kR_", 2.5); // 5.0(sim), 2.5(exp)
         kOmega_ = this->declare_parameter<double>("kOmega_", 0.35); //0.8(sim), 0.35(exp)
-        kI_ = this->declare_parameter<double>("kI_", 0.0); // 0.1 
-        cI_ = this->declare_parameter<double>("cI_", 0.0); // 0.5 
+        kI_ = this->declare_parameter<double>("kI_", 0.1); // 0.1 
+        cI_ = this->declare_parameter<double>("cI_", 0.5); // 0.5 
 
         // SLS offset Max torque
         // sls_offset_params_.tau_x_max_ = this->declare_parameter<double>("tau_x_max_", 4.15*2.21356); // 4.15*3.21356 for exp
@@ -168,6 +230,27 @@ class OffboardControl : public rclcpp::Node {
             ref_received_ = true;
         });
 
+        full_ref_subscriber_ = this->create_subscription<std_msgs::msg::Float64MultiArray>("/custom/trajectory_reference_full", 10, [this](const std_msgs::msg::Float64MultiArray::SharedPtr msg) {
+            if (msg->data.size() != 22) {
+                RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000, "Invalid full trajectory reference size");
+                return;
+            }
+            std::array<Eigen::Vector3d, 7> values;
+            for (int n = 0; n < 7; ++n) {
+                for (int i = 0; i < 3; ++i) {
+                    const double x = msg->data[3*n + i];
+                    if (!std::isfinite(x)) return;
+                    values[n](i) = x;
+                }
+            }
+            if (!std::isfinite(msg->data[21])) return;
+
+            full_ref_derivatives_ = values;
+            full_ref_yaw_ = msg->data[21];
+            full_ref_last_rx_ = this->now();
+            full_ref_received_ = true;
+        });
+
         // NOTE: using the _v1 topic to match PX4's internal uORB updates
         vehicle_status_subscriber_ =
             this->create_subscription<px4_msgs::msg::VehicleStatus>("/fmu/out/vehicle_status_v1", rclcpp::SensorDataQoS(), [this](const px4_msgs::msg::VehicleStatus::SharedPtr msg) {
@@ -180,7 +263,9 @@ class OffboardControl : public rclcpp::Node {
                     // Reset integral when entering offboard mode
                     reset_qsf_integral_ = true;
                     reset_position_integral_ = true;
-                    reset_inner_integral_ = true; 
+                    reset_inner_integral_ = true;
+                    previous_R_d_valid_ = false;
+                    Omega_d_filtered_.setZero(); 
                     RCLCPP_INFO(this->get_logger(), "Resetting integral state for QSF offset controller.");
                 } else if (!is_offboard_ && was_offboard) {
                     RCLCPP_INFO(this->get_logger(), "Offboard mode disengaged.");
@@ -318,6 +403,7 @@ class OffboardControl : public rclcpp::Node {
     rclcpp::Subscription<px4_msgs::msg::VehicleOdometry>::SharedPtr vehicle_odometry_subscriber_;
     rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr uav_odom_sub_;
     rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr load_odom_sub_;
+    rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr full_ref_subscriber_;
 
     // State Variables
     px4_msgs::msg::VehicleLocalPosition latest_local_pos_{};
@@ -327,6 +413,21 @@ class OffboardControl : public rclcpp::Node {
     bool ref_received_{false};
     bool is_offboard_{false};
     rclcpp::Time start_time_;
+
+    // Full desired load trajectory: position through sixth derivative, NED
+    std::array<Eigen::Vector3d, 7> full_ref_derivatives_{};
+    double full_ref_yaw_{0.0};
+    bool full_ref_received_{false};
+    rclcpp::Time full_ref_last_rx_{0, 0, RCL_ROS_TIME};
+
+    // Nominal flatness states, NED
+    Eigen::Vector3d nominal_qd_ = Eigen::Vector3d::UnitZ();
+    Eigen::Vector3d nominal_dqd_ = Eigen::Vector3d::Zero();
+    Eigen::Vector3d nominal_ddqd_ = Eigen::Vector3d::Zero();
+    Eigen::Vector3d nominal_pd_ = Eigen::Vector3d::Zero();
+    Eigen::Vector3d nominal_dpd_ = Eigen::Vector3d::Zero();
+    Eigen::Vector3d nominal_ddpd_ = Eigen::Vector3d::Zero();
+    Eigen::Vector3d nominal_ddRL_ = Eigen::Vector3d::Zero();
 
     // Control Parameters
     std::string control_mode_;
@@ -344,7 +445,7 @@ class OffboardControl : public rclcpp::Node {
     double mass_;
     double hover_thrust_;
     const double gravity_ = 9.8066;
-    std::string att_control_type_; // "Default", "QSF_offset", "Lee" (For later)
+    std::string att_control_type_; // "Default", "QSF_offset", "Lee", "Enhanced"
     double kR_;
     double kOmega_;
     double kI_;
@@ -371,8 +472,8 @@ class OffboardControl : public rclcpp::Node {
         double l = 0.75; // 0.92, Cable length
         double q_vec[3] = {0.0, 0.0, 0.0};
         double dq[3] = {0.0, 0.0, 0.0};
-        // double L_offset_[3] = {0.12, -0.12, 0.06}; // Offset of load from UAV in meters (FRD) (x, -y, -z)
-        double L_offset_[3] = {0.0, 0.0, 0.0}; // for 0 offset or Lee's control
+        double L_offset_[3] = {0.12, -0.12, 0.06}; // Offset of load from UAV in meters (FRD) (x, -y, -z)
+        // double L_offset_[3] = {0.0, 0.0, 0.0}; // for 0 offset or Lee's control
         double phi_rad_, theta_rad_, psi_rad_;
         // double tau_x_max_, tau_y_max_, tau_z_max_;
 
@@ -407,6 +508,27 @@ class OffboardControl : public rclcpp::Node {
     double attitude_tau_; // Attitude time constant for body rate control
     Eigen::Vector4d latest_attitude_;
 
+    // Desired attitude differentiation
+    Eigen::Matrix3d previous_R_d_ = Eigen::Matrix3d::Identity();
+    rclcpp::Time previous_R_d_time_{0, 0, RCL_ROS_TIME};
+    bool previous_R_d_valid_ = false;
+    Eigen::Vector3d Omega_d_filtered_ = Eigen::Vector3d::Zero();
+
+    // enhanced-coupling control
+    struct EnhancedCouplingOutput {
+        Eigen::Vector3d F_d;
+        Eigen::Matrix3d R_Bd;
+        double f;
+    };
+
+    std::optional<EnhancedCouplingOutput> enhanced_coupling_outer_loop(
+        const Eigen::Vector3d &pos_des_ned,
+        const Eigen::Vector3d &vel_des_ned,
+        const Eigen::Vector3d &acc_des_ned,
+        const Eigen::Vector3d &jerk_des_ned,
+        const Eigen::Vector3d &snap_des_ned,
+        double yaw_des_ned);
+
     // Methods
     rcl_interfaces::msg::SetParametersResult parameters_callback(const std::vector<rclcpp::Parameter> &parameters);
     void publish_offboard_control_mode();
@@ -423,7 +545,7 @@ class OffboardControl : public rclcpp::Node {
                                                                                                            const Eigen::Vector3d &snap_des_ned);
     Eigen::Vector3d sls_offset_thrust_torque_inner_loop(double thrust_command);
     // std::tuple<Eigen::Vector3d, Eigen::Vector3d, Eigen::Vector3d, Eigen::Vector3d, Eigen::Vector3d> sls_offset_differential_flatness();
-    void sls_offset_differential_flatness();
+    bool sls_offset_differential_flatness();
     sls_offset_ned_params sls_offset_enu_to_ned(sls_offset_params &sls_offset_params);
     std::pair<Eigen::Vector3d, double> sls_offset_attitude_to_body_rate_and_thrust(const Eigen::Vector4d &curr_att, const Eigen::Vector4d &ref_att, double ref_z_thrust);
 
@@ -441,6 +563,7 @@ class OffboardControl : public rclcpp::Node {
     void publish_inner_integral_debug(const double eI[3]);
     std::pair<Eigen::Vector3d, double> f450_px4_inverse_sitl(const Eigen::Vector3d &tau_nm, double thrust_n); // F450 physical wrench -> PX4 normalized torque/thrust
     std::pair<Eigen::Vector3d, double> f450_px4_inverse_experiment(const Eigen::Vector3d &tau_nm, double thrust_n);
+    Eigen::Vector3d lee_normalized_torque_no_offset(const Eigen::Matrix3d &R, const Eigen::Matrix3d &R_d, const Eigen::Vector3d &Omega_d, const Eigen::Vector3d &dOmega_d);
 };
 
 /**
@@ -593,17 +716,84 @@ void OffboardControl::publish_trajectory_setpoint() {
     Eigen::Vector3d a_ref(latest_ref_.acceleration[0], latest_ref_.acceleration[1], latest_ref_.acceleration[2]);
     Eigen::Vector3d j_ref(latest_ref_.jerk[0], latest_ref_.jerk[1], latest_ref_.jerk[2]);
 
+    const bool use_flatness = true;
+    if (use_flatness) {
+        const double ref_age = (this->now() - full_ref_last_rx_).seconds();
+        if (!full_ref_received_ || ref_age < 0.0 || ref_age > 0.2) {
+            RCLCPP_WARN_THROTTLE(
+                this->get_logger(), *this->get_clock(), 1000,
+                "Full trajectory reference missing or stale");
+            return;
+        }
+
+        // Use one internally consistent trajectory sample.
+        p_ref = full_ref_derivatives_[0];
+        v_ref = full_ref_derivatives_[1];
+        a_ref = full_ref_derivatives_[2];
+        j_ref = full_ref_derivatives_[3];
+        latest_ref_snap_ = full_ref_derivatives_[4];
+
+        if (!sls_offset_differential_flatness()) {
+            RCLCPP_WARN_THROTTLE(
+                this->get_logger(), *this->get_clock(), 1000,
+                "Differential-flatness calculation failed");
+            return;
+        }
+    }
+
     // Can add to the a_cmd types here, later (for different controller support)
     a_cmd = compute_acceleration_command(p, v, p_ref, v_ref, a_ref);
 
     if (attitude_received_ && ((control_mode_ == "attitude") || (control_mode_ == "rate") || (control_mode_ == "torque"))) {
         if (att_control_type_ == "QSF_offset" && sls_offset_params_.load_received_) {
             // enable flatness for mission only
-            if (flight_path_ == "setpoints_figure8") sls_offset_differential_flatness();
-            latest_ref_snap_ << sls_offset_params_.snapd1, sls_offset_params_.snapd2, sls_offset_params_.snapd3;
+            // if (flight_path_ == "setpoints_figure8") sls_offset_differential_flatness();
+            // latest_ref_snap_ << sls_offset_params_.snapd1, sls_offset_params_.snapd2, sls_offset_params_.snapd3;
+            auto result = enhanced_coupling_outer_loop(p_ref, v_ref, a_ref, j_ref, latest_ref_snap_, full_ref_yaw_);
 
             // Apply QSF slung load offset controller for attitude and rate mode control
             std::tie(q_cmd, rate_thrust_cmd, torque_cmd) = apply_QSF_offset_ctrl(p_ref, v_ref, a_ref, j_ref, latest_ref_snap_);
+        } else if (att_control_type_ == "Enhanced" && sls_offset_params_.load_received_) {
+            // Get snap for trajectory tracking
+            // if (flight_path_ == "setpoints_figure8") sls_offset_differential_flatness();
+            // latest_ref_snap_ << sls_offset_params_.snapd1, sls_offset_params_.snapd2, sls_offset_params_.snapd3;
+
+            // ========================================================
+            // Enhanced-coupling outer loop
+            // ========================================================
+
+            auto result = enhanced_coupling_outer_loop(p_ref, v_ref, a_ref, j_ref, latest_ref_snap_, latest_ref_.yaw);
+
+            if (!result.has_value()) {
+                RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000, "Enhanced coupling: invalid outer-loop command");
+                return;
+            }
+
+            // Desired rotation matrix for existing inner loop
+            sls_offset_params_.R_Bd = result->R_Bd;
+
+            // Existing inner loop uses signed body-Z force (-f)
+            sls_offset_params_.des_thrust = -result->f;
+
+            // Positive specific thrust [m/s^2]
+            const double thrust_command = result->f / mass_;
+
+            publish_qsf_attitude_debug();
+
+            // ========================================================
+            // NED -> ENU desired quaternion
+            // ========================================================
+            Eigen::Quaterniond q_des_ned(result->R_Bd);
+            Eigen::Quaterniond q_des_enu = px4_ros_com::frame_transforms::px4_to_ros_orientation(q_des_ned);
+            q_cmd << q_des_enu.w(), q_des_enu.x(), q_des_enu.y(), q_des_enu.z();
+
+            // attitude/rate control
+            rate_thrust_cmd = sls_offset_attitude_to_body_rate_and_thrust(latest_attitude_, q_cmd, thrust_command);
+            // torque control
+            if (control_mode_ == "torque") {
+                torque_cmd = sls_offset_thrust_torque_inner_loop(thrust_command);
+                rate_thrust_cmd.second = lee_sitl_normalized_thrust_;
+            }
         } else if (att_control_type_ == "Lee") {
             // apply Lee's geometric controller for torque mode
             publish_se3_setpoint(sls_offset_params_);
@@ -675,8 +865,8 @@ void OffboardControl::publish_trajectory_setpoint() {
         msg.position = {static_cast<float>(p_ref.x() + sls_offset_params_.L_offset_[0]), static_cast<float>(p_ref.y() + sls_offset_params_.L_offset_[1]), static_cast<float>(p_ref.z() - sls_offset_params_.L_offset_[2] - sls_offset_params_.l)};
         msg.velocity = {static_cast<float>(v_ref.x()), static_cast<float>(v_ref.y()), static_cast<float>(v_ref.z())};
         msg.acceleration = {static_cast<float>(a_ref.x()), static_cast<float>(a_ref.y()), static_cast<float>(a_ref.z())};
-    } else if (control_mode_ == "torque" && attitude_received_) {
-        publish_torque_thrust_setpoints(torque_cmd, rate_thrust_cmd.second && (att_control_type_ == "QSF_offset"));
+    } else if (control_mode_ == "torque" && attitude_received_ && (att_control_type_ == "QSF_offset" || att_control_type_ == "Enhanced")) {
+        publish_torque_thrust_setpoints(torque_cmd, rate_thrust_cmd.second);
         msg.position = {static_cast<float>(p_ref.x() + sls_offset_params_.L_offset_[0]), static_cast<float>(p_ref.y() + sls_offset_params_.L_offset_[1]), static_cast<float>(p_ref.z() - sls_offset_params_.L_offset_[2] - sls_offset_params_.l)};
         msg.velocity = {static_cast<float>(v_ref.x()), static_cast<float>(v_ref.y()), static_cast<float>(v_ref.z())};
         msg.acceleration = {static_cast<float>(a_ref.x()), static_cast<float>(a_ref.y()), static_cast<float>(a_ref.z())};
@@ -749,6 +939,32 @@ void OffboardControl::publish_se3_setpoint(OffboardControl::sls_offset_params &s
     R_d.col(1) = y_B;
     R_d.col(2) = z_B;
 
+    // calculate Omega_d = R_d^T * dR_d/dt
+    const rclcpp::Time current_time = this->now();
+    if (previous_R_d_valid_) {
+        const double dt = (current_time - previous_R_d_time_).seconds();
+        if (dt > 0.001 && dt < 0.1) {
+            // Relative desired rotation
+            const Eigen::Matrix3d Q = previous_R_d_.transpose() * R_d;
+            // Approximate desired angular velocity
+            const Eigen::Matrix3d W = (Q - Q.transpose()) / (2.0 * dt);
+            const Eigen::Vector3d Omega_d_raw(W(2, 1), W(0, 2), W(1, 0));
+
+            // First-order low-pass filter, 5 Hz
+            constexpr double cutoff_hz = 5.0;
+            const double alpha = 1.0 - std::exp(-2.0 * M_PI * cutoff_hz * dt);
+            Omega_d_filtered_ += alpha * (Omega_d_raw - Omega_d_filtered_);
+
+        } else {
+            Omega_d_filtered_.setZero();
+        }
+    }
+    // Save current desired attitude
+    previous_R_d_ = R_d;
+    previous_R_d_time_ = current_time;
+    previous_R_d_valid_ = true;
+    const Eigen::Vector3d Omega_d = Omega_d_filtered_;
+
     // geometric torque control
     Eigen::Quaterniond q_enu(latest_attitude_(0), latest_attitude_(1), latest_attitude_(2), latest_attitude_(3)); // w,x,y,z
     Eigen::Quaterniond q_ned = px4_ros_com::frame_transforms::ros_to_px4_orientation(q_enu);
@@ -763,52 +979,29 @@ void OffboardControl::publish_se3_setpoint(OffboardControl::sls_offset_params &s
     double f = -F_d.dot(R_.col(2)); // f = -F_d R e3
     sls_offset_params_.des_thrust = -f; // for debug publisher
     double thrust_command = f / mass_;
-    // Eigen::Vector3d torque_cmd = sls_offset_thrust_torque_inner_loop(thrust_command);
+    Eigen::Vector3d torque_cmd = sls_offset_thrust_torque_inner_loop(thrust_command);
 
     // use different drone mass in sdf and tune calib_thrust_ until acc = 0
     // RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 200, "[Lee] z_err=%.3f", e_p.z());
     // RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 200, "[Lee] z=%.3f vz=%.3f", p.z(), v.z());
     // sls_offset_params_.R_Bd << Eigen::Matrix3d::Identity(); // calibration test
     // double calibration_thrust = std::clamp(calib_thrust_, 0.0, 1.0);
-    // publish_torque_thrust_setpoints(torque_cmd, calibration_thrust);
 
     double normalized_thrust;
-    normalized_thrust = norm_thrust_const_ * thrust_command + norm_thrust_offset_;
+    // normalized_thrust = norm_thrust_const_ * thrust_command + norm_thrust_offset_;
     // normalized_thrust =  -0.0009405*thrust_command*thrust_command + 0.05662*thrust_command + 0.12421;
-    normalized_thrust = std::clamp(normalized_thrust, 0.0, 1.0);
+    // normalized_thrust = std::clamp(normalized_thrust, 0.0, 1.0);
 
     // Produced together with normalized torque by f450_px4_inverse_sitl()
-    // normalized_thrust = lee_sitl_normalized_thrust_;
+    normalized_thrust = lee_sitl_normalized_thrust_;
 
-    // publish_torque_thrust_setpoints(torque_cmd, normalized_thrust); 
+    // normalized torque control
+    // Initial hover test:
+    // const Eigen::Vector3d Omega_d = Eigen::Vector3d::Zero();
+    // const Eigen::Vector3d dOmega_d = Eigen::Vector3d::Zero();
+    // const auto torque_cmd = lee_normalized_torque_no_offset(R_, R_d, Omega_d, dOmega_d);
 
-    // px4 rate control
-    Eigen::Vector4d q_des_ned = rotation_matrix_to_quaternion(R_d);
-    Eigen::Quaterniond q_ned_obj(q_des_ned(0), q_des_ned(1), q_des_ned(2), q_des_ned(3));
-    Eigen::Quaterniond q_enu_obj = px4_ros_com::frame_transforms::px4_to_ros_orientation(q_ned_obj);
-    Eigen::Vector4d q_des_enu(q_enu_obj.w(), q_enu_obj.x(), q_enu_obj.y(), q_enu_obj.z());
-    auto rate_thrust_cmd = sls_offset_attitude_to_body_rate_and_thrust(latest_attitude_, q_des_enu, thrust_command);
-
-    // PX4 rate-control identification excitation
-    // const double t_offboard = (this->now() - start_time_).seconds();
-    // constexpr double settle_time = 5.0;   // hover first
-    // constexpr double test_time   = 15.0;
-    // constexpr double A            = 1.0;  // rad/s 
-    // constexpr double freq         = 1.0;   // Hz
-    // double excitation = 0.0;
-    // const double t_id = t_offboard - settle_time;
-
-    // if (t_id >= 0.0 && t_id <= test_time) {
-    //     const double envelope = 0.5 * (1.0 - std::cos(2.0 * M_PI * t_id / test_time));
-    //     excitation = envelope * A * std::sin(2.0 * M_PI * freq * t_id);
-    // }
-    // rate_thrust_cmd.first.x() += excitation;  // rpy (xyz) excitation
-    // // hard safety clamp AFTER adding excitation
-    // for (auto &rate : rate_thrust_cmd.first) {
-    //     rate = std::clamp(rate, -ref_rate_limit_, ref_rate_limit_);
-    // }
-
-    publish_rate_setpoints(rate_thrust_cmd.first, rate_thrust_cmd.second);
+    publish_torque_thrust_setpoints(torque_cmd, normalized_thrust); 
 }
 
 Eigen::Vector3d OffboardControl::compute_acceleration_command(const Eigen::Vector3d &p, const Eigen::Vector3d &v, const Eigen::Vector3d &p_d, const Eigen::Vector3d &v_d, const Eigen::Vector3d &a_d) {
@@ -939,6 +1132,7 @@ OffboardControl::sls_offset_ned_params OffboardControl::sls_offset_enu_to_ned(Of
     return sls_offset_ned;
 }
 
+
 std::tuple<Eigen::Vector4d, std::pair<Eigen::Vector3d, double>, Eigen::Vector3d> OffboardControl::apply_QSF_offset_ctrl(const Eigen::Vector3d &pos_des_ned, const Eigen::Vector3d &vel_des_ned,
                                                                                                                         const Eigen::Vector3d &acc_des_ned, const Eigen::Vector3d &jerk_des_ned,
                                                                                                                         const Eigen::Vector3d &snap_des_ned) {
@@ -1023,6 +1217,43 @@ std::tuple<Eigen::Vector4d, std::pair<Eigen::Vector3d, double>, Eigen::Vector3d>
     return {q_des_enu, rate_thrust_cmd, torque_cmd};
 }
 
+Eigen::Vector3d OffboardControl::lee_normalized_torque_no_offset(const Eigen::Matrix3d &R, const Eigen::Matrix3d &R_d, const Eigen::Vector3d &Omega_d, const Eigen::Vector3d &dOmega_d) {
+    // Current angular velocity in FRD
+    const Eigen::Vector3d Omega = sls_offset_params_.latest_rate_frd_;
+
+    // 1. Geometric attitude error
+    // eR = 0.5 * vee(Rd^T R - R^T Rd)
+    const Eigen::Matrix3d E = R_d.transpose() * R - R.transpose() * R_d;
+
+    const Eigen::Vector3d eR(0.5 * E(2, 1), 0.5 * E(0, 2), 0.5 * E(1, 0));
+
+    // 2. Angular velocity error
+    const Eigen::Vector3d eOmega =  Omega - R.transpose() * R_d * Omega_d;
+
+    // 3. Angular acceleration feedforward
+    const Eigen::Vector3d alpha_ff = -Omega.cross(R.transpose() * R_d * Omega_d) + R.transpose() * R_d * dOmega_d;
+    // const Eigen::Vector3d gyro_ff = 
+
+    // 4. Normalized geometric controller gains
+    // const Eigen::Vector3d KR_norm(0.20, 0.20, 0.08);
+    // const Eigen::Vector3d KOmega_norm(0.070, 0.070, 0.030);
+    const Eigen::Vector3d KR_norm(0.35, 0.35, 0.08);
+    const Eigen::Vector3d KOmega_norm(0.10, 0.10, 0.030);
+    const Eigen::Vector3d KAlpha_norm(0.0, 0.0, 0.0);
+
+    // 5. Direct PX4 normalized torque
+    Eigen::Vector3d torque_norm = -KR_norm.cwiseProduct(eR) - KOmega_norm.cwiseProduct(eOmega) + KAlpha_norm.cwiseProduct(alpha_ff);
+    
+    // echo torque_norm
+    // RCLCPP_INFO(this->get_logger(), "Normalized Torque: (%.3f, %.3f, %.3f)", torque_norm.x(), torque_norm.y(), torque_norm.z());
+
+    for (int i = 0; i < 3; ++i) {
+        torque_norm[i] = std::clamp(torque_norm[i], -1.0, 1.0);
+    }
+
+    return torque_norm;
+}
+
 Eigen::Vector3d OffboardControl::sls_offset_thrust_torque_inner_loop(double thrust_command) {
     double Omega[3] = {sls_offset_params_.latest_rate_frd_.x(), sls_offset_params_.latest_rate_frd_.y(), sls_offset_params_.latest_rate_frd_.z()};
     double Omegad[3] = {sls_offset_params_.Omegad1, sls_offset_params_.Omegad2, sls_offset_params_.Omegad3};
@@ -1074,26 +1305,26 @@ Eigen::Vector3d OffboardControl::sls_offset_thrust_torque_inner_loop(double thru
     // tau[0] = std::clamp(tau[0] / sls_offset_params_.tau_x_max_, -1.0, 1.0);
     // tau[1] = std::clamp(tau[1] / sls_offset_params_.tau_y_max_, -1.0, 1.0);
     // tau[2] = std::clamp(tau[2] / sls_offset_params_.tau_z_max_, -1.0, 1.0);
-    tau[0] = std::clamp(tau[0] / 5.41429, -1.0, 1.0);
-    tau[1] = std::clamp(tau[1] / 5.58995, -1.0, 1.0);
-    tau[2] = std::clamp(tau[2] / 0.667, -1.0, 1.0); // torque fitting
+    // tau[0] = std::clamp(tau[0] / 5.41429, -1.0, 1.0);
+    // tau[1] = std::clamp(tau[1] / 5.58995, -1.0, 1.0);
+    // tau[2] = std::clamp(tau[2] / 0.667, -1.0, 1.0); // torque fitting
 
-    // Eigen::Vector3d tau_raw(tau[0], tau[1], tau[2]); // [N m]
-    // // thrust_command is acceleration [m/s^2].
-    // // Convert it back to positive physical thrust [N].
-    // const double thrust_n = mass_ * thrust_command; 
+    Eigen::Vector3d tau_raw(tau[0], tau[1], tau[2]); // [N m]
+    // thrust_command is acceleration [m/s^2].
+    // Convert it back to positive physical thrust [N].
+    const double thrust_n = mass_ * thrust_command; 
 
-    // std::pair<Eigen::Vector3d, double> normalized;
-    // // if (use_sim_){
-    // //     normalized = f450_px4_inverse_sitl(tau_raw, thrust_n);
-    // // } else {
-    //     normalized = f450_px4_inverse_experiment(tau_raw, thrust_n);
-    // // }
-    // lee_sitl_normalized_thrust_ = normalized.second;
-    // return normalized.first;
+    std::pair<Eigen::Vector3d, double> normalized;
+    if (use_sim_){
+        normalized = f450_px4_inverse_sitl(tau_raw, thrust_n);
+    } else {
+        normalized = f450_px4_inverse_experiment(tau_raw, thrust_n);
+    }
+    lee_sitl_normalized_thrust_ = normalized.second;
+    return normalized.first;
 
-    Eigen::Vector3d tau_vec(tau[0], tau[1], tau[2]);
-    return tau_vec;
+    // Eigen::Vector3d tau_vec(tau[0], tau[1], tau[2]);
+    // return tau_vec;
 }
 
 std::pair<Eigen::Vector3d, double> OffboardControl::f450_px4_inverse_experiment(const Eigen::Vector3d &tau_nm, double thrust_n) {
@@ -1849,41 +2080,156 @@ std::pair<Eigen::Vector3d, double> OffboardControl::f450_px4_inverse_sitl(const 
     return {torque_norm, thrust_norm};
 }
 
-void OffboardControl::sls_offset_differential_flatness() {
-    // fig8
-    double t = this->get_clock()->now().seconds() - start_time_.seconds(); // clock from publisher
-    double Od[3], dOd[3], ddRL[3];
-    // double xipd[3], dxipd[3], d2xipd[3], d3xipd[3], d4xipd[3];
-    // diff_flatness_mission_QSF(t, sls_offset_params_.load_mass_, mass_, sls_offset_params_.l, gravity_, sls_offset_params_.psi_rad_, sls_offset_params_.L_offset_, T, A, B, Od, dOd, xipd, dxipd, d2xipd,
-    //                           d3xipd, d4xipd, ddRL, &sls_offset_params_.Td_scaler);
+bool OffboardControl::sls_offset_differential_flatness() {
+    if (!full_ref_received_ || !attitude_received_) return false;
 
-    // flatness based on low angular acc.
-    double aLd[3], snapd[3];
-    double Omega[3] = {sls_offset_params_.latest_rate_frd_.x(), sls_offset_params_.latest_rate_frd_.y(), sls_offset_params_.latest_rate_frd_.z()};
-    Flatness_mission_spfig8(t, sls_offset_params_.load_mass_, mass_, gravity_, sls_offset_params_.l, sls_offset_params_.L_offset_, 
-                            sls_offset_params_.phi_rad_, sls_offset_params_.theta_rad_, sls_offset_params_.psi_rad_, Omega, 
-                            /*A=*/1.5, /*B=*/1.0, /*omega=*/0.4,
-                            Od, dOd, aLd, snapd);
+    const auto &d = full_ref_derivatives_;
 
-    // Store outputs
-    sls_offset_params_.Omegad1 = Od[0];
-    sls_offset_params_.Omegad2 = Od[1];
-    sls_offset_params_.Omegad3 = Od[2];
-    sls_offset_params_.dOmegad1 = dOd[0];
-    sls_offset_params_.dOmegad2 = dOd[1];
-    sls_offset_params_.dOmegad3 = dOd[2];
-    sls_offset_params_.aLd1 = aLd[0];
-    sls_offset_params_.aLd2 = aLd[1];
-    sls_offset_params_.aLd3 = aLd[2];
-    sls_offset_params_.snapd1 = snapd[0];
-    sls_offset_params_.snapd2 = snapd[1];
-    sls_offset_params_.snapd3 = snapd[2]; // output snap since not included in publisher's msg
+    const double mp = sls_offset_params_.load_mass_;
+    const double mq = mass_;
+    const double l  = sls_offset_params_.l;
+    const double g  = gravity_;
 
-    // Eigen::Vector3d pos_des(xipd[0], xipd[1], xipd[2]);
-    // Eigen::Vector3d vel_des(dxipd[0], dxipd[1], dxipd[2]);
-    // Eigen::Vector3d acc_des(d2xipd[0], d2xipd[1], d2xipd[2]);
-    // Eigen::Vector3d jerk_des(d3xipd[0], d3xipd[1], d3xipd[2]);
-    // Eigen::Vector3d snap_des(d4xipd[0], d4xipd[1], d4xipd[2]);
+    const Vec3 e3 = Vec3::UnitZ();
+    const Vec3 L(sls_offset_params_.L_offset_[0], sls_offset_params_.L_offset_[1], sls_offset_params_.L_offset_[2]);
+
+    // Current UAV attitude: ROS ENU/FLU -> PX4 NED/FRD
+    Eigen::Quaterniond q_enu(latest_attitude_(0), latest_attitude_(1), latest_attitude_(2), latest_attitude_(3));
+
+    if (!q_enu.coeffs().allFinite() || q_enu.norm() < 1e-8) return false;
+    q_enu.normalize();
+    Eigen::Quaterniond q_ned = px4_ros_com::frame_transforms::ros_to_px4_orientation(q_enu);
+    q_ned.normalize();
+
+    const Eigen::Matrix3d R = q_ned.toRotationMatrix();
+    const Vec3 Omega = sls_offset_params_.latest_rate_frd_;
+    const double psi = std::atan2(R(1,0), R(0,0));
+    if (!Omega.allFinite()) return false;
+
+    // --------------------------------------------------
+    // 1. Desired cable tension and direction
+    // MATLAB: T = mp*(ddpL - g*e3)
+    //         qd = -T/norm(T)
+    // --------------------------------------------------
+    const Vec3 T = mp * (d[2] - g*e3);
+    Jet5 minus_T{{-T, -mp*d[3], -mp*d[4], -mp*d[5], -mp*d[6]}};
+    Jet5 qjet{};
+    if (!unit_vector_jet(minus_T, qjet, 4)) return false;
+
+    // --------------------------------------------------
+    // 2. Desired suspension-point derivatives
+    // p_d = pL_d - l*qd
+    // --------------------------------------------------
+    const Vec3 pivot_dd = d[2] - l*qjet[2];
+    const Vec3 pivot_d3 = d[3] - l*qjet[3];
+    const Vec3 pivot_d4 = d[4] - l*qjet[4];
+
+    // --------------------------------------------------
+    // 3. Preliminary desired force
+    // Matches Simulink's low-angular-acceleration model
+    // --------------------------------------------------
+    const Vec3 centrifugal = R * Omega.cross(Omega.cross(L));
+    const Vec3 Fd = T + mq*(pivot_dd - centrifugal) - mq*g*e3;
+
+    // Simulink neglects derivatives of the measured
+    // centrifugal term in these expressions.
+    const Vec3 dFd  = mp*d[3] + mq*pivot_d3;
+    const Vec3 ddFd = mp*d[4] + mq*pivot_d4;
+
+    if (!Fd.allFinite() || !dFd.allFinite() || !ddFd.allFinite() || std::abs(Fd.z()) < 1e-8) return false;
+
+    // --------------------------------------------------
+    // 4. Preliminary desired attitude
+    // MATLAB: b3 = -Fd/norm(Fd)
+    // --------------------------------------------------
+    const double theta = std::atan((Fd.x()*std::cos(psi) + Fd.y()*std::sin(psi)) / Fd.z());
+    const Vec3 b1ref(std::cos(theta), 0.0, -std::sin(theta));
+    Jet5 b3{};
+
+    if (!unit_vector_jet(Jet5{{-Fd, -dFd, -ddFd, Vec3::Zero(), Vec3::Zero()}}, b3, 2)) return false;
+
+    const Vec3 &z0 = b3[0];
+    const Vec3 &z1 = b3[1];
+    const Vec3 &z2 = b3[2];
+
+    // Project heading onto the plane normal to b3.
+    // Treat b1ref as constant during differentiation,
+    // as in the supplied MATLAB implementation.
+    Jet5 projection{{
+        b1ref - z0*(z0.dot(b1ref)),
+        -z1*(z0.dot(b1ref)) - z0*(z1.dot(b1ref)),
+        -z2*(z0.dot(b1ref))
+            - 2.0*z1*(z1.dot(b1ref))
+            - z0*(z2.dot(b1ref)),
+        Vec3::Zero(),
+        Vec3::Zero()
+    }};
+
+    Jet5 b1{};
+
+    if (!unit_vector_jet(projection, b1, 2))
+        return false;
+
+    // --------------------------------------------------
+    // 5. Rbd, dRbd, ddRbd
+    // --------------------------------------------------
+    const Vec3 b2    = z0.cross(b1[0]);
+    const Vec3 db2   = z1.cross(b1[0])
+                     + z0.cross(b1[1]);
+    const Vec3 ddb2  = z2.cross(b1[0])
+                     + 2.0*z1.cross(b1[1])
+                     + z0.cross(b1[2]);
+
+    Eigen::Matrix3d Rd, dRd, ddRd;
+
+    Rd.col(0) = b1[0];
+    Rd.col(1) = b2;
+    Rd.col(2) = z0;
+
+    dRd.col(0) = b1[1];
+    dRd.col(1) = db2;
+    dRd.col(2) = z1;
+
+    ddRd.col(0) = b1[2];
+    ddRd.col(1) = ddb2;
+    ddRd.col(2) = z2;
+
+    // --------------------------------------------------
+    // 6. Nominal angular references and offset term
+    // --------------------------------------------------
+    const Vec3 Od = vee_skew(Rd.transpose() * dRd);
+    const Vec3 dOd = vee_skew(dRd.transpose()*dRd + Rd.transpose()*ddRd);
+
+    // Acceleration [m/s^2], not mass-weighted force.
+    const Vec3 ddRL = ddRd * L;
+
+    if (!Od.allFinite() || !dOd.allFinite() || !ddRL.allFinite()) return false;
+
+    // --------------------------------------------------
+    // 7. Store nominal references
+    // --------------------------------------------------
+    nominal_qd_   = qjet[0];
+    nominal_dqd_  = qjet[1];
+    nominal_ddqd_ = qjet[2];
+    nominal_pd_   = d[0] - l*qjet[0];
+    nominal_dpd_  = d[1] - l*qjet[1];
+    nominal_ddpd_ = pivot_dd;
+    nominal_ddRL_ = ddRL;
+
+    sls_offset_params_.Omegad1 = Od.x();
+    sls_offset_params_.Omegad2 = Od.y();
+    sls_offset_params_.Omegad3 = Od.z();
+    sls_offset_params_.dOmegad1 = dOd.x();
+    sls_offset_params_.dOmegad2 = dOd.y();
+    sls_offset_params_.dOmegad3 = dOd.z();
+    sls_offset_params_.aLd1 = ddRL.x();
+    sls_offset_params_.aLd2 = ddRL.y();
+    sls_offset_params_.aLd3 = ddRL.z();
+    sls_offset_params_.snapd1 = d[4].x();
+    sls_offset_params_.snapd2 = d[4].y();
+    sls_offset_params_.snapd3 = d[4].z();
+
+    return true;
 }
 
 std::pair<Eigen::Vector3d, double> OffboardControl::sls_offset_attitude_to_body_rate_and_thrust(const Eigen::Vector4d &curr_att, const Eigen::Vector4d &ref_att, double ref_z_thrust) {
@@ -2110,15 +2456,15 @@ void OffboardControl::publish_rate_setpoints(const Eigen::Vector3d &rate_cmd_flu
 
 void OffboardControl::publish_torque_thrust_setpoints(const Eigen::Vector3d &torque_cmd, double thrust_cmd) {
     // Thrust and torque control
-    VehicleTorqueSetpoint torque_msg{};
-    torque_msg.xyz = {static_cast<float>(torque_cmd(0)), static_cast<float>(torque_cmd(1)), static_cast<float>(torque_cmd(2))};
-    torque_msg.timestamp = this->get_clock()->now().nanoseconds() / 1000;
-    torque_setpoint_publisher_->publish(torque_msg);
-
     VehicleThrustSetpoint thrust_msg{};
     thrust_msg.xyz = {0.0, 0.0, static_cast<float>(-thrust_cmd)};
     thrust_msg.timestamp = this->get_clock()->now().nanoseconds() / 1000;
     thrust_setpoint_publisher_->publish(thrust_msg);
+
+    VehicleTorqueSetpoint torque_msg{};
+    torque_msg.xyz = {static_cast<float>(torque_cmd(0)), static_cast<float>(torque_cmd(1)), static_cast<float>(torque_cmd(2))};
+    torque_msg.timestamp = this->get_clock()->now().nanoseconds() / 1000;
+    torque_setpoint_publisher_->publish(torque_msg);
 }
 
 inline Eigen::Vector4d OffboardControl::rotation_matrix_to_quaternion(const Eigen::Matrix3d &R) {
@@ -2170,6 +2516,168 @@ inline Eigen::Matrix3d OffboardControl::quaternion_to_rotation_matrix(const Eige
 
         2 * q(1) * q(3) - 2 * q(0) * q(2), 2 * q(0) * q(1) + 2 * q(2) * q(3), q(0) * q(0) - q(1) * q(1) - q(2) * q(2) + q(3) * q(3);
     return rotmat;
+}
+
+std::optional<OffboardControl::EnhancedCouplingOutput> OffboardControl::enhanced_coupling_outer_loop(
+    const Eigen::Vector3d &pos_des_ned,
+    const Eigen::Vector3d &vel_des_ned,
+    const Eigen::Vector3d &acc_des_ned,
+    const Eigen::Vector3d &jerk_des_ned,
+    const Eigen::Vector3d &snap_des_ned,
+    double yaw_des_ned)
+{
+    // ============================================================
+    // 1. Enhanced-coupling parameters
+    // ============================================================
+    const double mq = mass_;
+    const double mp = sls_offset_params_.load_mass_;
+    const double mT = mq + mp;
+    const double l  = sls_offset_params_.l;
+    const double g  = gravity_;
+
+    const Eigen::Vector3d e3(0.0, 0.0, 1.0);
+
+    constexpr double kappa = 0.65;  
+    const Eigen::Matrix3d Kp = Eigen::Vector3d(5.0, 5.0, 9.0).asDiagonal();
+    const Eigen::Matrix3d Kd = Eigen::Vector3d(4.0, 4.0, 6.0).asDiagonal();
+
+    if (!attitude_received_ || !sls_offset_params_.load_received_) return std::nullopt;
+
+    if (!pos_des_ned.allFinite() || !vel_des_ned.allFinite() || !acc_des_ned.allFinite() || !jerk_des_ned.allFinite() ||
+        !snap_des_ned.allFinite() || !std::isfinite(yaw_des_ned))
+        return std::nullopt;
+
+    // ============================================================
+    // 2. Current states (NED)
+    // ============================================================
+    // Reuses existing conversion and updates:
+    // R_bi, q_vec, dq, phi_rad_, theta_rad_, psi_rad_
+    auto sls = sls_offset_enu_to_ned(sls_offset_params_);
+
+    const Eigen::Map<
+        const Eigen::Matrix<double, 3, 3, Eigen::RowMajor>>
+        R(sls_offset_params_.R_bi);
+
+    const Eigen::Vector3d pq(sls_offset_params_.latest_pos_enu_.y(), sls_offset_params_.latest_pos_enu_.x(), -sls_offset_params_.latest_pos_enu_.z());
+    const Eigen::Vector3d vpq(sls_offset_params_.latest_vel_enu_.y(), sls_offset_params_.latest_vel_enu_.x(), -sls_offset_params_.latest_vel_enu_.z());
+
+    const Eigen::Vector3d Omega = sls_offset_params_.latest_rate_frd_;
+
+    const Eigen::Vector3d L(sls_offset_params_.L_offset_[0], sls_offset_params_.L_offset_[1], sls_offset_params_.L_offset_[2]);
+
+    // Suspension-point position and velocity
+    const Eigen::Vector3d p = pq + R * L;
+    const Eigen::Vector3d dp = vpq + R * Omega.cross(L);
+
+    // Cable direction
+    const Eigen::Vector3d q(sls.q[0], sls.q[1], sls.q[2]);
+    const Eigen::Vector3d dq(sls_offset_params_.dq[0], sls_offset_params_.dq[1], sls_offset_params_.dq[2]);
+
+    if (!R.allFinite() || !p.allFinite() || !dp.allFinite() || !q.allFinite() || !dq.allFinite() || !Omega.allFinite()) return std::nullopt;
+
+    // ============================================================
+    // 3. Desired cable direction
+    // ============================================================
+    const Eigen::Vector3d qd   = nominal_qd_;
+    const Eigen::Vector3d dqd  = nominal_dqd_;
+    const Eigen::Vector3d ddqd = nominal_ddqd_;
+    
+    // ============================================================
+    // 4. Desired suspension-point states
+    // ============================================================
+    const Eigen::Vector3d pd   = nominal_pd_;
+    const Eigen::Vector3d dpd  = nominal_dpd_;
+    const Eigen::Vector3d ddpd = nominal_ddpd_;
+
+    // ============================================================
+    // 5. Enhanced-coupling errors
+    // ============================================================
+
+    const Eigen::Vector3d ep = p - pd;
+    const Eigen::Vector3d ev = dp - dpd;
+
+    const Eigen::Vector3d eq = q - qd;
+    const Eigen::Vector3d deq = dq - dqd;
+
+    const Eigen::Vector3d ec = ep - kappa * l * eq;
+
+    const Eigen::Vector3d dec = ev - kappa * l * deq;
+
+
+    // ============================================================
+    // 6. Virtual control input Wc
+    // ============================================================
+    // Feedforward:
+    // Wd = mT*ddpd + mp*l*ddqd
+    const Eigen::Vector3d Wd = mT * ddpd + mp * l * ddqd;
+
+    // Elementwise tanh, without extra saturation scales
+    const Eigen::Vector3d tanh_ec =
+        ec.unaryExpr([](double x) {
+            return std::tanh(x);
+        });
+
+    const Eigen::Vector3d tanh_dec =
+        dec.unaryExpr([](double x) {
+            return std::tanh(x);
+        });
+
+    // Enhanced-coupling PD controller
+    const Eigen::Vector3d Wc = Wd - Kp * tanh_ec - Kd * tanh_dec;
+
+    // ============================================================
+    // 7. Convert Wc to desired physical thrust force Fd
+    // ============================================================
+    const Eigen::Vector3d ddRL = nominal_ddRL_;
+    const Eigen::Vector3d F_d = Wc - mT * g * e3 - mq * ddRL;
+    const double F_norm = F_d.norm();
+    if (!F_d.allFinite() || F_norm < 1e-6) return std::nullopt;
+
+    // ============================================================
+    // 8. Desired attitude reconstruction
+    // ============================================================
+
+    // Desired third body axis (FRD, expressed in NED)
+    const Eigen::Vector3d b3d =
+        -F_d / F_norm;
+
+    // Desired heading
+    const Eigen::Vector3d b1h(
+        std::cos(yaw_des_ned),
+        std::sin(yaw_des_ned),
+        0.0);
+
+    const Eigen::Vector3d b2_temp =
+        b3d.cross(b1h);
+
+    if (b2_temp.norm() < 1e-6)
+        return std::nullopt;
+
+    const Eigen::Vector3d b2d =
+        b2_temp.normalized();
+
+    const Eigen::Vector3d b1d =
+        b2d.cross(b3d).normalized();
+
+    Eigen::Matrix3d R_Bd;
+
+    R_Bd.col(0) = b1d;
+    R_Bd.col(1) = b2d;
+    R_Bd.col(2) = b3d;
+
+    // ============================================================
+    // 9. Desired thrust magnitude
+    // ============================================================
+
+    // f = -Fd^T R e3
+    const double f = -F_d.dot(R.col(2));
+    if (!std::isfinite(f) || f <= 0.0) return std::nullopt;
+
+    // ============================================================
+    // 10. Return outer-loop commands
+    // ============================================================
+
+    return EnhancedCouplingOutput{F_d, R_Bd, f};
 }
 
 int main(int argc, char *argv[]) {

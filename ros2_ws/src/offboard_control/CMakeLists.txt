@@ -10,6 +10,7 @@ find_package(sensor_msgs REQUIRED)
 find_package(Eigen3 REQUIRED)
 find_package(px4_ros_com REQUIRED) # Standard upstream package
 find_package(tf2 REQUIRED)
+find_package(std_msgs REQUIRED)
 
 # =========================================================================
 # Build Libraries

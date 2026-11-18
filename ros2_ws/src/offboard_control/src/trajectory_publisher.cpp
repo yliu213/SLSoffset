@@ -1,12 +1,13 @@
 /**
  * @brief Trajectory publisher / path generator
  * @file trajectory_publisher.cpp
- * @author Dion Walton <ddwalton@ualberta.ca>
+ * @author Yongqing Liu <yo12@ualberta.ca>
  */
 
 #include <px4_msgs/msg/trajectory_setpoint.hpp>
 #include <px4_msgs/msg/vehicle_status.hpp>
 #include <rclcpp/rclcpp.hpp>
+#include <std_msgs/msg/float64_multi_array.hpp>
 
 #include <Eigen/Core>
 #include <Eigen/Dense>
@@ -15,6 +16,7 @@
 #include <chrono>
 #include <cmath>
 #include <vector>
+#include <array>
 
 using namespace px4_msgs::msg;
 using namespace std::chrono_literals;
@@ -24,6 +26,7 @@ class TrajectoryPublisher : public rclcpp::Node {
   public:
     TrajectoryPublisher() : Node("trajectory_publisher") {
         publisher_ = this->create_publisher<px4_msgs::msg::TrajectorySetpoint>("/custom/trajectory_reference", 10);
+        full_ref_publisher_ = this->create_publisher<std_msgs::msg::Float64MultiArray>("/custom/trajectory_reference_full", 10);
 
         // declare parameter
         flight_path_ = this->declare_parameter<std::string>("flight_path", "hover");
@@ -55,7 +58,9 @@ class TrajectoryPublisher : public rclcpp::Node {
         Eigen::Vector3d acceleration{};
         Eigen::Vector3d jerk{};
         Eigen::Vector3d snap{};
-        float yaw;
+        Eigen::Vector3d d5 = Eigen::Vector3d::Zero();
+        Eigen::Vector3d d6 = Eigen::Vector3d::Zero();
+        float yaw{0.0f};
     };
 
     /**
@@ -109,8 +114,24 @@ class TrajectoryPublisher : public rclcpp::Node {
         // msg.snap = {(float)ref.snap.x(), (float)ref.snap.y(), (float)ref.snap.z()}; // Does not exist on this message type, just ignore for now
         msg.yaw = ref.yaw;
         msg.timestamp = this->get_clock()->now().nanoseconds() / 1000;
-
         publisher_->publish(msg);
+
+        // full_msg with up to 6th order derivatives
+        std_msgs::msg::Float64MultiArray full_msg;
+        const std::array<Eigen::Vector3d, 7> derivatives = {
+            ref.position, ref.velocity, ref.acceleration,
+            ref.jerk, ref.snap, ref.d5, ref.d6
+        };
+        // data[0..20]: position and derivatives, orders 0..6
+        // data[21]: desired yaw (NED)
+        full_msg.data.resize(22);
+        for (int n = 0; n < 7; ++n) {
+            for (int i = 0; i < 3; ++i) {
+                full_msg.data[3*n + i] = derivatives[n](i);
+            }
+        }
+        full_msg.data[21] = ref.yaw;
+        full_ref_publisher_->publish(full_msg);
     }
 
     TrajectoryReference compute_figure8_reference(double t_sec) const {
@@ -128,14 +149,9 @@ class TrajectoryPublisher : public rclcpp::Node {
         ref.acceleration = Eigen::Vector3d(-A * omega * omega * s, -4.0 * B * omega * omega * s * c, 0.0);
         ref.jerk = Eigen::Vector3d(-A * omega * omega * omega * c, -4.0 * B * omega * omega * omega * (c * c - s * s), 0.0);
         ref.snap = Eigen::Vector3d(A * std::pow(omega, 4) * s, 16.0 * B * std::pow(omega, 4) * s * c, 0.0); // newly added
+        ref.d5 = Eigen::Vector3d(A * std::pow(omega, 5) * c, 16.0 * B * std::pow(omega, 5) * (c*c - s*s), 0.0);
+        ref.d6 = Eigen::Vector3d(-A * std::pow(omega, 6) * s, -64.0 * B * std::pow(omega, 6) * s*c, 0.0);
         ref.yaw = 0.0f;
-
-        // Independent yaw excitation
-        // const double yaw_amp = 20.0 * M_PI / 180.0;  // 20 deg
-        // const double yaw_omega = 1.7;                 // rad/s
-        // const double yaw_phase = M_PI / 6.0;
-        // // Independent yaw oscillation
-        // ref.yaw = yaw_amp * std::sin(yaw_omega * t_sec + yaw_phase);
 
         return ref;
     }
@@ -155,6 +171,8 @@ class TrajectoryPublisher : public rclcpp::Node {
         ref.acceleration = Eigen::Vector3d(-R * omega * omega * cos_wt, -R * omega * omega * sin_wt, 0.0);
         ref.jerk = Eigen::Vector3d(R * omega * omega * omega * sin_wt, -R * omega * omega * omega * cos_wt, 0.0);
         ref.snap = Eigen::Vector3d(R * omega * omega * omega * omega * cos_wt, R * omega * omega * omega * omega * sin_wt, 0.0);
+        ref.d5 = Eigen::Vector3d(-R * std::pow(omega, 5) * sin_wt, R * std::pow(omega, 5) * cos_wt, 0.0);
+        ref.d6 = Eigen::Vector3d(-R * std::pow(omega, 6) * cos_wt, -R * std::pow(omega, 6) * sin_wt, 0.0);
         ref.yaw = 0.0f;
 
         return ref;
@@ -181,6 +199,10 @@ class TrajectoryPublisher : public rclcpp::Node {
         ref.position = Eigen::Vector3d(x, y, z);
         ref.velocity = Eigen::Vector3d((omega * (-y)), (omega * x), z_vel);
         ref.acceleration = Eigen::Vector3d((omega * omega * (-x)), (omega * omega * (-y)), 0.0);
+        ref.jerk = Eigen::Vector3d(std::pow(omega, 3) * y, -std::pow(omega, 3) * x, 0.0);
+        ref.snap = Eigen::Vector3d(std::pow(omega, 4) * x, std::pow(omega, 4) * y, 0.0);
+        ref.d5 = Eigen::Vector3d(-std::pow(omega, 5) * y, std::pow(omega, 5) * x, 0.0);
+        ref.d6 = Eigen::Vector3d(-std::pow(omega, 6) * x, -std::pow(omega, 6) * y, 0.0);
         ref.yaw = 0.0f;
 
         return ref;
@@ -245,6 +267,7 @@ class TrajectoryPublisher : public rclcpp::Node {
     }
 
     rclcpp::Publisher<px4_msgs::msg::TrajectorySetpoint>::SharedPtr publisher_;
+    rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr full_ref_publisher_;
     rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr param_callback_handle_;
     std::string flight_path_;
 
