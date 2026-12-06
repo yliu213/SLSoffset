@@ -22,6 +22,7 @@
 #include <px4_msgs/msg/vehicle_thrust_setpoint.hpp>
 #include <px4_msgs/msg/vehicle_torque_setpoint.hpp>
 #include <std_msgs/msg/float64_multi_array.hpp>
+#include <px4_msgs/msg/offset_rate_setpoint.hpp>
 
 #include <rclcpp/rclcpp.hpp>
 #include <stdint.h>
@@ -203,6 +204,7 @@ class OffboardControl : public rclcpp::Node {
         qsf_attitude_debug_publisher_ = this->create_publisher<geometry_msgs::msg::PoseArray>("debug/qsf_attitude", 10);
         controller_output_debug_publisher_ = this->create_publisher<geometry_msgs::msg::WrenchStamped>("debug/qsf_controller_output", 10);
         inner_integral_debug_publisher_ =this->create_publisher<geometry_msgs::msg::Vector3Stamped>("/debug/qsf_inner_integral", 10);
+        offset_rate_setpoint_publisher_ = this->create_publisher<px4_msgs::msg::OffsetRateSetpoint>(px4_namespace + "in/offset_rate_setpoint",rclcpp::SensorDataQoS());
 
         // Subscribers
         vehicle_local_position_subscriber_ = this->create_subscription<px4_msgs::msg::VehicleLocalPosition>(
@@ -396,6 +398,7 @@ class OffboardControl : public rclcpp::Node {
     rclcpp::Publisher<geometry_msgs::msg::Vector3Stamped>::SharedPtr inner_integral_debug_publisher_;
     rclcpp::Publisher<TrajectorySetpoint>::SharedPtr trajectory_setpoint_publisher_;
     rclcpp::Publisher<TrajectorySetpoint>::SharedPtr debug_trajectory_setpoint_publisher_;
+    rclcpp::Publisher<px4_msgs::msg::OffsetRateSetpoint>::SharedPtr offset_rate_setpoint_publisher_;
 
     rclcpp::Subscription<px4_msgs::msg::VehicleLocalPosition>::SharedPtr vehicle_local_position_subscriber_;
     rclcpp::Subscription<TrajectorySetpoint>::SharedPtr trajectory_ref_subscriber_;
@@ -514,6 +517,8 @@ class OffboardControl : public rclcpp::Node {
     bool previous_R_d_valid_ = false;
     Eigen::Vector3d Omega_d_filtered_ = Eigen::Vector3d::Zero();
 
+    Eigen::Vector3d Omega_offset_lp = Eigen::Vector3d::Zero();
+
     // enhanced-coupling control
     struct EnhancedCouplingOutput {
         Eigen::Vector3d F_d;
@@ -553,7 +558,12 @@ class OffboardControl : public rclcpp::Node {
     std::pair<Eigen::Vector3d, double> attitude_to_body_rate_and_thrust(const Eigen::Vector4d &curr_att, const Eigen::Vector4d &ref_att, const Eigen::Vector3d &ref_acc);
     Eigen::Vector4d acceleration_to_quaternion(const Eigen::Vector3d &vector_acc, const double &yaw);
     void publish_attitude_setpoints(const double &thrust_cmd, const Eigen::Vector4d &target_attitude_enu);
-    void publish_rate_setpoints(const Eigen::Vector3d &rate_cmd_flu, const double &thrust_cmd);
+    // void publish_rate_setpoints(const Eigen::Vector3d &rate_cmd_flu, const double &thrust_cmd);
+    void publish_rate_setpoints(
+        const Eigen::Vector3d &rate_cmd_flu,
+        const double &thrust_cmd,
+        const Eigen::Vector3d &offset_rate_frd =
+            Eigen::Vector3d::Zero());
     void publish_torque_thrust_setpoints(const Eigen::Vector3d &torque_cmd, double thrust_cmd);
     inline Eigen::Vector4d rotation_matrix_to_quaternion(const Eigen::Matrix3d &R);
     inline Eigen::Matrix3d quaternion_to_rotation_matrix(const Eigen::Vector4d &q);
@@ -700,6 +710,8 @@ void OffboardControl::publish_trajectory_setpoint() {
         return;
     }
 
+    Eigen::Vector3d offset_rate_frd = Eigen::Vector3d::Zero();
+
     // Commands
     Eigen::Vector3d a_cmd{};
     Eigen::Vector4d q_cmd{};
@@ -746,22 +758,15 @@ void OffboardControl::publish_trajectory_setpoint() {
 
     if (attitude_received_ && ((control_mode_ == "attitude") || (control_mode_ == "rate") || (control_mode_ == "torque"))) {
         if (att_control_type_ == "QSF_offset" && sls_offset_params_.load_received_) {
-            // enable flatness for mission only
-            // if (flight_path_ == "setpoints_figure8") sls_offset_differential_flatness();
-            // latest_ref_snap_ << sls_offset_params_.snapd1, sls_offset_params_.snapd2, sls_offset_params_.snapd3;
-            auto result = enhanced_coupling_outer_loop(p_ref, v_ref, a_ref, j_ref, latest_ref_snap_, full_ref_yaw_);
-
+            // ========================================================
+            // QSF outer loop
+            // ========================================================
             // Apply QSF slung load offset controller for attitude and rate mode control
-            std::tie(q_cmd, rate_thrust_cmd, torque_cmd) = apply_QSF_offset_ctrl(p_ref, v_ref, a_ref, j_ref, latest_ref_snap_);
+            std::tie(q_cmd, rate_thrust_cmd, torque_cmd) = apply_QSF_offset_ctrl(p_ref, v_ref, a_ref, j_ref, latest_ref_snap_); 
         } else if (att_control_type_ == "Enhanced" && sls_offset_params_.load_received_) {
-            // Get snap for trajectory tracking
-            // if (flight_path_ == "setpoints_figure8") sls_offset_differential_flatness();
-            // latest_ref_snap_ << sls_offset_params_.snapd1, sls_offset_params_.snapd2, sls_offset_params_.snapd3;
-
             // ========================================================
             // Enhanced-coupling outer loop
             // ========================================================
-
             auto result = enhanced_coupling_outer_loop(p_ref, v_ref, a_ref, j_ref, latest_ref_snap_, latest_ref_.yaw);
 
             if (!result.has_value()) {
@@ -771,10 +776,8 @@ void OffboardControl::publish_trajectory_setpoint() {
 
             // Desired rotation matrix for existing inner loop
             sls_offset_params_.R_Bd = result->R_Bd;
-
             // Existing inner loop uses signed body-Z force (-f)
             sls_offset_params_.des_thrust = -result->f;
-
             // Positive specific thrust [m/s^2]
             const double thrust_command = result->f / mass_;
 
@@ -787,13 +790,99 @@ void OffboardControl::publish_trajectory_setpoint() {
             Eigen::Quaterniond q_des_enu = px4_ros_com::frame_transforms::px4_to_ros_orientation(q_des_ned);
             q_cmd << q_des_enu.w(), q_des_enu.x(), q_des_enu.y(), q_des_enu.z();
 
-            // attitude/rate control
+            // Existing attitude and thrust normalization
             rate_thrust_cmd = sls_offset_attitude_to_body_rate_and_thrust(latest_attitude_, q_cmd, thrust_command);
-            // torque control
-            if (control_mode_ == "torque") {
-                torque_cmd = sls_offset_thrust_torque_inner_loop(thrust_command);
-                rate_thrust_cmd.second = lee_sitl_normalized_thrust_;
-            }
+
+            if (control_mode_ == "rate") {
+                const auto &sls = sls_offset_params_;
+                const double mq = mass_;
+                const double mp = sls.load_mass_;
+                const double mT = mq + mp;
+                const double l = sls.l;
+                const double muT = mq * mp / mT;
+
+                // Actual and desired rotation matrices (FRD -> NED)
+                const Eigen::Map<const Eigen::Matrix<double, 3, 3, Eigen::RowMajor>> R(sls.R_bi);
+                const Eigen::Matrix3d &Rd = result->R_Bd;
+
+                // Measured and nominal desired angular velocities
+                const Eigen::Vector3d Omega = sls.latest_rate_frd_;
+                const Eigen::Vector3d Omegad(sls.Omegad1, sls.Omegad2, sls.Omegad3);
+
+                // Cable direction and its derivative (NED)
+                const Eigen::Vector3d q(sls.q_vec[0], sls.q_vec[1], sls.q_vec[2]);
+                const Eigen::Vector3d dq(sls.dq[0], sls.dq[1], sls.dq[2]);
+
+                // Suspension offset (FRD)
+                const Eigen::Vector3d L(sls.L_offset_[0], sls.L_offset_[1], sls.L_offset_[2]);
+
+                // 1. CoM inertia and effective inertia
+                const Eigen::Matrix3d JC = Eigen::Vector3d(sls.Iqxx, sls.Iqyy, sls.Iqzz).asDiagonal();
+                const Eigen::Vector3d aT = L.cross(R.transpose() * q);
+                const Eigen::Matrix3d JT = JC + muT * aT * aT.transpose();
+
+                // 2. Reconstruct cable tension
+                // Actual-axis commanded thrust force in NED [N]
+                const Eigen::Vector3d F = -result->f * R.col(2);
+                const Eigen::Vector3d centrifugal = R * Omega.cross(Omega.cross(L));
+                const double T_hat_s = -(mp / mT) * q.dot(F) + muT * (l * dq.squaredNorm() - q.dot(centrifugal));
+                const Eigen::Vector3d T_hat = -T_hat_s * q;
+
+                // 3. Offset-compensating moment
+                const Eigen::Vector3d dT = L.cross(R.transpose() * T_hat);
+
+                // 4. Geometric attitude error
+                const Eigen::Vector3d eR = vee_skew(Rd.transpose() * R);
+
+                if (kOmega_ <= 1e-6 ||
+                    !std::isfinite(T_hat_s) || T_hat_s <= 0.0 ||
+                    !JT.allFinite() || !dT.allFinite()) {
+                    RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000, "Invalid offset-aware rate calculation");
+                    return;
+                }
+
+                // 5. Offset-aware commanded angular velocity (Eq. 30)
+                const Eigen::Vector3d Omega_offset = JC * JT.ldlt().solve(dT) / kOmega_;
+
+                // const double tau_filter = 1.0;
+                // const double alpha = 1.0 - std::exp(-0.004 / tau_filter); // dT = 0.004 for sim
+                // Omega_offset_lp += alpha * (Omega_offset - Omega_offset_lp);
+                // const Eigen::Vector3d Omega_offset_hp = Omega_offset - Omega_offset_lp;
+                // Eigen::Vector3d Omega_c = R.transpose() * Rd * Omegad - (kR_ / kOmega_) * eR + Omega_offset_hp; // compensate in transient
+                // Eigen::Vector3d Omega_c = R.transpose() * Rd * Omegad - (kR_ / kOmega_) * eR; // + Omega_offset;
+                // if (!Omega_c.allFinite()) return;
+                // 6. Rate saturation
+                // for (int i = 0; i < 3; ++i) Omega_c[i] = std::clamp(Omega_c[i], -ref_rate_limit_, ref_rate_limit_);
+                // 7. FRD -> FLU for the existing rate publisher
+                // rate_thrust_cmd.first << Omega_c.x(), -Omega_c.y(), -Omega_c.z();
+
+                // Unbiased geometric commanded rate (FRD)
+                Eigen::Vector3d Omega_nom = R.transpose() * Rd * Omegad - (kR_ / kOmega_) * eR;
+                if (!Omega_nom.allFinite() ||
+                    !Omega_offset.allFinite()) {
+                    return;
+                }
+
+                // Preserve existing angular-rate limit
+                for (int i = 0; i < 3; ++i) {
+                    Omega_nom[i] = std::clamp(Omega_nom[i], -ref_rate_limit_, ref_rate_limit_);
+                    // Limit the combined proportional rate reference
+                    const double combined = std::clamp(
+                        Omega_nom[i] + Omega_offset[i],
+                        -ref_rate_limit_,
+                        ref_rate_limit_);
+                    offset_rate_frd[i] = combined - Omega_nom[i];
+                }
+
+                // Nominal FRD -> FLU for existing rate publisher
+                rate_thrust_cmd.first << Omega_nom.x(), -Omega_nom.y(), -Omega_nom.z();
+            } 
+            publish_rate_setpoints(rate_thrust_cmd.first, rate_thrust_cmd.second, offset_rate_frd);
+            return;
+            // else if (control_mode_ == "torque") {
+            //     torque_cmd = sls_offset_thrust_torque_inner_loop(thrust_command);
+            //     rate_thrust_cmd.second = lee_sitl_normalized_thrust_;
+            // }
         } else if (att_control_type_ == "Lee") {
             // apply Lee's geometric controller for torque mode
             publish_se3_setpoint(sls_offset_params_);
@@ -2433,24 +2522,49 @@ void OffboardControl::publish_attitude_setpoints(const double &thrust_cmd, const
     attitude_setpoint_publisher_->publish(msg);
 }
 
-void OffboardControl::publish_rate_setpoints(const Eigen::Vector3d &rate_cmd_flu, const double &thrust_cmd) {
+// void OffboardControl::publish_rate_setpoints(const Eigen::Vector3d &rate_cmd_flu, const double &thrust_cmd) {
+//     VehicleRatesSetpoint msg{};
+//     msg.timestamp = this->get_clock()->now().nanoseconds() / 1000;
+
+//     // Convert FLU (ROS2 body) to FRD (px4 body) frame
+//     // Baselink frame = FLU for ROS2, aircraft frame = FRD for px4
+//     Eigen::Vector3d body_rate_frd = px4_ros_com::frame_transforms::baselink_to_aircraft_body_frame(rate_cmd_flu);
+
+//     // Assign RPY
+//     msg.roll = static_cast<float>(body_rate_frd(0));
+//     msg.pitch = static_cast<float>(body_rate_frd(1));
+//     msg.yaw = static_cast<float>(body_rate_frd(2));
+
+//     // Assign thrust
+//     msg.thrust_body[0] = 0.0f;
+//     msg.thrust_body[1] = 0.0f;
+//     msg.thrust_body[2] = static_cast<float>(-thrust_cmd);
+
+//     rate_setpoint_publisher_->publish(msg);
+// }
+void OffboardControl::publish_rate_setpoints(const Eigen::Vector3d &rate_cmd_flu, const double &thrust_cmd, const Eigen::Vector3d &offset_rate_frd){
+    const uint64_t timestamp = this->get_clock()->now().nanoseconds() / 1000;
+
+    // 1. Publish offset compensation (already FRD)
+    px4_msgs::msg::OffsetRateSetpoint offset_msg{};
+    offset_msg.timestamp = timestamp;
+    offset_msg.rate_offset = {
+        static_cast<float>(offset_rate_frd.x()),
+        static_cast<float>(offset_rate_frd.y()),
+        static_cast<float>(offset_rate_frd.z())
+    };
+    offset_rate_setpoint_publisher_->publish(offset_msg);
+
+    // 2. Publish nominal angular velocity
     VehicleRatesSetpoint msg{};
-    msg.timestamp = this->get_clock()->now().nanoseconds() / 1000;
-
-    // Convert FLU (ROS2 body) to FRD (px4 body) frame
-    // Baselink frame = FLU for ROS2, aircraft frame = FRD for px4
-    Eigen::Vector3d body_rate_frd = px4_ros_com::frame_transforms::baselink_to_aircraft_body_frame(rate_cmd_flu);
-
-    // Assign RPY
-    msg.roll = static_cast<float>(body_rate_frd(0));
-    msg.pitch = static_cast<float>(body_rate_frd(1));
-    msg.yaw = static_cast<float>(body_rate_frd(2));
-
-    // Assign thrust
+    msg.timestamp = timestamp;
+    const Eigen::Vector3d body_rate_frd = px4_ros_com::frame_transforms:: baselink_to_aircraft_body_frame(rate_cmd_flu);
+    msg.roll  = static_cast<float>(body_rate_frd.x());
+    msg.pitch = static_cast<float>(body_rate_frd.y());
+    msg.yaw   = static_cast<float>(body_rate_frd.z());
     msg.thrust_body[0] = 0.0f;
     msg.thrust_body[1] = 0.0f;
     msg.thrust_body[2] = static_cast<float>(-thrust_cmd);
-
     rate_setpoint_publisher_->publish(msg);
 }
 
