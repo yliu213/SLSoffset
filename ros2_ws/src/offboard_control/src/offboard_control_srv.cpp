@@ -517,6 +517,7 @@ class OffboardControl : public rclcpp::Node {
     bool previous_R_d_valid_ = false;
     Eigen::Vector3d Omega_d_filtered_ = Eigen::Vector3d::Zero();
 
+    // offset rate control parameters
     Eigen::Vector3d Omega_offset_lp = Eigen::Vector3d::Zero();
 
     // enhanced-coupling control
@@ -525,6 +526,7 @@ class OffboardControl : public rclcpp::Node {
         Eigen::Matrix3d R_Bd;
         double f;
     };
+
 
     std::optional<EnhancedCouplingOutput> enhanced_coupling_outer_loop(
         const Eigen::Vector3d &pos_des_ned,
@@ -2714,9 +2716,19 @@ std::optional<OffboardControl::EnhancedCouplingOutput> OffboardControl::enhanced
     const Eigen::Vector3d deq = dq - dqd;
 
     const Eigen::Vector3d ec = ep - kappa * l * eq;
-
     const Eigen::Vector3d dec = ev - kappa * l * deq;
 
+    // integral
+    // Actual load position error in NED [m]
+    const Eigen::Vector3d eL = sls.load_pos - pos_des_ned;
+    if (!eL.allFinite()) return std::nullopt;
+
+    // Reuse existing position integral reset
+    if (reset_position_integral_) {
+        position_integral_.setZero();
+        first_position_integral_call_ = true;
+        reset_position_integral_ = false;
+    }
 
     // ============================================================
     // 6. Virtual control input Wc
@@ -2737,7 +2749,12 @@ std::optional<OffboardControl::EnhancedCouplingOutput> OffboardControl::enhanced
         });
 
     // Enhanced-coupling PD controller
-    const Eigen::Vector3d Wc = Wd - Kp * tanh_ec - Kd * tanh_dec;
+    // const Eigen::Vector3d Wc = Wd - Kp * tanh_ec - Kd * tanh_dec;
+
+    // Enhanced-coupling PID controller
+    const Eigen::Matrix3d KI = Eigen::Vector3d(1.0, 1.0, 1.0).asDiagonal();
+    const Eigen::Vector3d F_integral = KI * position_integral_;
+    const Eigen::Vector3d Wc = Wd - Kp * tanh_ec - Kd * tanh_dec - F_integral;
 
     // ============================================================
     // 7. Convert Wc to desired physical thrust force Fd
@@ -2787,10 +2804,53 @@ std::optional<OffboardControl::EnhancedCouplingOutput> OffboardControl::enhanced
     const double f = -F_d.dot(R.col(2));
     if (!std::isfinite(f) || f <= 0.0) return std::nullopt;
 
+
+    // ============================================================
+    // Load-position integral update
+    // ============================================================
+
+    const rclcpp::Time now = this->now();
+
+    if (first_position_integral_call_) {
+        last_position_integral_time_ = now;
+        first_position_integral_call_ = false;
+
+    } else {
+        const double dt = (now - last_position_integral_time_).seconds();
+
+        last_position_integral_time_ = now;
+
+        // Check collective thrust before normalization/clipping
+        const double thrust_norm_raw =
+            norm_thrust_const_ * (f / mass_)
+            + norm_thrust_offset_;
+
+        if (is_offboard_ &&
+            ki_ > 0.0 &&
+            dt > 0.0 && dt < 0.1 &&
+            (now - start_time_).seconds() >= 5.0 &&
+            thrust_norm_raw > 0.0 &&
+            thrust_norm_raw < 1.0) {
+
+            position_integral_ += eL * dt;
+
+            // Maximum integral force contribution [N]
+            const Eigen::Vector3d force_limit(1.0, 1.0, 2.0);
+
+            for (int i = 0; i < 3; ++i) {
+                const double limit = std::min(
+                    position_integral_limit_,
+                    force_limit[i] / ki_);
+
+                position_integral_[i] = std::clamp(
+                    position_integral_[i], -limit, limit);
+            }
+        }
+    }
+
     // ============================================================
     // 10. Return outer-loop commands
     // ============================================================
-
     return EnhancedCouplingOutput{F_d, R_Bd, f};
 }
 
