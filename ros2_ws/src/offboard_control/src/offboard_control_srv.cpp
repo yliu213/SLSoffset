@@ -1447,9 +1447,9 @@ std::pair<Eigen::Vector3d, double> OffboardControl::f450_px4_inverse_experiment(
     // This curve was identified in SITL.
     // It is being used provisionally for the physical experiment.
     // ------------------------------------------------------------
-    constexpr double c2 = -0.0009405;    // *** FROM SITL CALIBRATION ***
-    constexpr double c1 =  0.05662;      // *** FROM SITL CALIBRATION ***
-    constexpr double c0 =  0.12421;      // *** FROM SITL CALIBRATION ***
+    constexpr double c2 =  0.0;    
+    constexpr double c1 =  0.0517949040;      
+    constexpr double c0 =  0.0823482085;     
 
     // Physical PX4 output configuration:
     //
