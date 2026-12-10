@@ -87,6 +87,8 @@ class TrajectoryPublisher : public rclcpp::Node {
 
         if (flight_path_ == "figure8") {
             ref = compute_figure8_reference(t_sec);
+        } else if (flight_path_ == "zero_jerk") {
+            ref = compute_zero_jerk_reference(t_sec);
         } else if (flight_path_ == "circle") {
             ref = compute_circle_reference(t_sec);
         } else if (flight_path_ == "helix") {
@@ -134,10 +136,150 @@ class TrajectoryPublisher : public rclcpp::Node {
         full_ref_publisher_->publish(full_msg);
     }
 
+    static double zj_smoothstep(double u, int order) {
+        constexpr std::array<double, 5> c{
+            126., -420., 540., -315., 70.
+        };
+        double value = 0.0;
+        for (int i = 0; i < 5; ++i) {
+            const int n = i + 5;
+            double coeff = c[i];
+            if (order >= 0) {
+                for (int j = 0; j < order; ++j)
+                    coeff *= n - j;
+            } else {
+                for (int j = 1; j <= -order; ++j)
+                    coeff /= n + j;
+            }
+            value += coeff * std::pow(u, n - order);
+        }
+        return value;
+    }
+
+    TrajectoryReference zj_acceleration_profile(
+        const Eigen::Vector3d &from,
+        const Eigen::Vector3d &direction,
+        double t,
+        const std::array<double, 7> &duration,
+        const std::array<double, 8> &accel) const
+    {
+        double x = 0.0, v = 0.0;
+        std::array<double, 7> jet{};
+
+        for (int i = 0; i < 7; ++i) {
+            const double T = duration[i];
+            const double s = std::clamp(t, 0.0, T);
+            const double u = s / T;
+
+            const double a0 = accel[i];
+            const double da = accel[i + 1] - a0;
+
+            jet[0] = x + v*s + 0.5*a0*s*s
+                + da*T*T*zj_smoothstep(u, -2);
+
+            jet[1] = v + a0*s
+                + da*T*zj_smoothstep(u, -1);
+
+            jet[2] = a0 + da*zj_smoothstep(u, 0);
+
+            for (int n = 3; n <= 6; ++n)
+                jet[n] = da*zj_smoothstep(u, n-2)
+                    / std::pow(T, n-2);
+
+            if (t <= T) break;
+
+            x = jet[0];
+            v = jet[1];
+            t -= T;
+        }
+        TrajectoryReference ref{};
+        ref.position     = from + direction*jet[0];
+        ref.velocity     = direction*jet[1];
+        ref.acceleration = direction*jet[2];
+        ref.jerk         = direction*jet[3];
+        ref.snap         = direction*jet[4];
+        ref.d5           = direction*jet[5];
+        ref.d6           = direction*jet[6];
+        ref.yaw          = 0.0f;
+
+        return ref;
+    }
+
+    TrajectoryReference compute_zero_jerk_reference(double t_sec) const {
+        constexpr double z = -0.5;
+        constexpr double b = 1.0;
+        constexpr double hover_time = 10.0;
+        const Eigen::Vector3d origin(0.0, 0.0, z);
+
+        if (!is_offboard_ || t_sec < hover_time) return compute_step_reference(0.0, 0.0, z);
+        double t = t_sec - hover_time;
+
+        // ==========================================
+        // Part 1: Ramp tracking
+        // ==========================================
+        constexpr double r = 1.0;
+        constexpr double h = 0.5;
+        constexpr double c = 6.0;
+        constexpr double T_ramp = 4*r + 2*h + c;
+
+        const std::array<Eigen::Vector3d, 7> points{{
+            {0., 0., z},
+            {-b, 0., z},
+            { b, 0., z},
+            {0., 0., z},
+            {0., -b, z},
+            {0.,  b, z},
+            {0., 0., z}
+        }};
+
+        for (size_t i = 0; i + 1 < points.size(); ++i) {
+            if (t < T_ramp) {
+                const Eigen::Vector3d delta = points[i + 1] - points[i];
+                const double a = delta.norm() / ((r+h)*(2*r+h+c));
+
+                return zj_acceleration_profile(
+                    points[i], delta.normalized(), t,
+                    {r, h, r, c, r, h, r},
+                    {0., a, a, 0., 0., -a, -a, 0.});
+            }
+            t -= T_ramp;
+        }
+
+        // ==========================================
+        // Part 2: Parabolic tracking
+        // ==========================================
+        constexpr double rp = 1.2;
+        constexpr double hp = 4.0;
+        constexpr double ap = 0.15;
+        constexpr double half = (hp-rp)/2.0;
+        constexpr double T_para = 4*rp + 2*half + hp;
+
+        const std::array<Eigen::Vector3d, 4> directions{{
+            { 1.,  0., 0.},
+            {-1.,  0., 0.},
+            { 0.,  1., 0.},
+            { 0., -1., 0.}
+        }};
+
+        for (const auto &direction : directions) {
+            if (t < T_para) {
+                return zj_acceleration_profile(
+                    origin, direction, t,
+                    {rp, half, rp, hp, rp, half, rp},
+                    {0., ap, ap, -ap, -ap, ap, ap, 0.});
+            }
+
+            t -= T_para;
+        }
+
+        // Final hover
+        return compute_step_reference(0.0, 0.0, z);
+    }
+
     TrajectoryReference compute_figure8_reference(double t_sec) const {
         const double A = 1.5;      // 1.5
         const double B = 1.0;      // 1.0
-        const double omega = 0.4;  // 0.4 
+        const double omega = 0.6;  // 0.4 
         const double z_ref = -0.5; 
 
         const double s = std::sin(omega * t_sec);
@@ -234,7 +376,7 @@ class TrajectoryPublisher : public rclcpp::Node {
         return ref;
     }
 
-    TrajectoryReference compute_step_reference(const double x, const double y, const double z) {
+    TrajectoryReference compute_step_reference(const double x, const double y, const double z) const{
         TrajectoryReference ref{};
 
         ref.position = Eigen::Vector3d(x, y, z);
